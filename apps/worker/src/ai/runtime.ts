@@ -3,6 +3,7 @@ import {
   AI_DIRTY_TTL_SEC,
   aiDirtyKey,
   createGeminiClient,
+  createVuaThauNotifier,
   LlmError,
   maybeScheduleChatbotReply,
   repairAdGreetingEchoes,
@@ -35,6 +36,8 @@ type AiEnv = Pick<
   | 'HANDOFF_ESCALATE_AFTER_MIN'
   | 'LARK_WEBHOOK_URL'
   | 'LARK_WEBHOOK_SECRET'
+  | 'VUATHAU_NOTIFY_URL'
+  | 'VUATHAU_NOTIFY_SECRET'
 >;
 
 /**
@@ -122,6 +125,10 @@ export function buildAiRuntimeDeps(input: BuildAiDepsInput): BuiltAiDeps {
       handoffReminderMin: env.HANDOFF_ESCALATE_AFTER_MIN,
     },
     larkFallback,
+    vuathau:
+      env.VUATHAU_NOTIFY_URL && env.VUATHAU_NOTIFY_SECRET
+        ? createVuaThauNotifier({ url: env.VUATHAU_NOTIFY_URL, secret: env.VUATHAU_NOTIFY_SECRET, logger })
+        : null,
   };
   return { enabled: llm !== null, deps, larkFallback };
 }

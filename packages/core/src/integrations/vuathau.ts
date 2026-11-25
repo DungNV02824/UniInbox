@@ -1,0 +1,268 @@
+// Tích hợp Vua Thầu (hồ sơ công trình CTV gửi qua chatbot "Cập nhật công trình"):
+//   - Báo (notify): bot vừa ghi nhật ký công trình ⇒ POST sang Vua Thầu (mạng nội bộ, có chữ ký HMAC). Vua Thầu
+//     nhận báo thì gọi lại API đọc (bên dưới) lấy dữ liệu — lời báo chỉ chứa id, không chứa dữ liệu khách.
+//   - Đọc (export): API riêng cho Vua Thầu (khoá VUATHAU_API_KEY) trả nhật ký công trình kèm người gửi, ảnh / video,
+//     thông tin khách; tải file chỉ được file đính trong tin thuộc nhật ký công trình.
+// Vua Thầu không còn đọc thẳng DB / kho S3 của UniInbox: hai bên chỉ phụ thuộc hợp đồng JSON này.
+import { createHmac } from 'node:crypto';
+import { sql } from 'drizzle-orm';
+import type { DbLike } from '../inbox/read-model';
+
+/** Một trường nhật ký công trình (địa chỉ, nhà thầu, SĐT nhà thầu, tọa độ, tiến độ…). */
+export interface VuaThauField {
+  key: string;
+  label: string;
+  value: string;
+}
+
+export interface VuaThauMedia {
+  key: string;
+  mime: string;
+  sent_at: string;
+}
+
+/** Một dòng nhật ký công trình xuất cho Vua Thầu. */
+export interface VuaThauProjectLog {
+  id: string;
+  conversation_id: string;
+  created_at: string;
+  updated_at: string;
+  fields: VuaThauField[];
+  contact: {
+    id: string;
+    name: string;
+    phone: string;
+    /** khoá ⇒ { label, value } (need, khu_vuc, so_tai_khoan…) */
+    profile_fields: Record<string, { label?: string; value?: string }>;
+  };
+  images: VuaThauMedia[];
+  videos: VuaThauMedia[];
+}
+
+/** Thông tin đầy đủ một khách (khung "Thông tin khách"), để Vua Thầu đồng bộ hồ sơ CTV. */
+export interface VuaThauContact {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  avatar: string;
+  tags: string[];
+  notes: string;
+  profile_fields: Record<string, { label?: string; value?: string }>;
+  updated_at: string;
+}
+
+export const VUATHAU_EXPORT_MAX_LIMIT = 200;
+
+// Danh sách id truyền 1 chuỗi "a,b,c" rồi string_to_array trong SQL: drizzle tách mảng JS trong sql`` thành
+// nhiều tham số ($1, $2) nên `any(${ids}::text[])` lỗi cú pháp. Id là uuid (không có dấu phẩy).
+const iso = (v: unknown): string => (v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString());
+
+/**
+ * Nhật ký công trình cập nhật sau mốc (updated_at, id) — tăng dần, tối đa `limit` (1..200). Mốc trống ⇒ từ đầu.
+ * updated_at làm tròn mili giây (JSON / Date của JS chỉ tới mili giây: mốc trả về dùng lại được, không lấy lặp).
+ * Ảnh / video: đính kèm trong các tin thuộc nhật ký (message_ids), theo giờ gửi.
+ */
+export async function exportProjectLogs(
+  db: DbLike,
+  input: { afterAt?: Date | null; afterId?: string | null; limit: number },
+): Promise<VuaThauProjectLog[]> {
+  const limit = Math.min(Math.max(1, Math.trunc(input.limit) || 1), VUATHAU_EXPORT_MAX_LIMIT);
+  const afterAt = input.afterAt ?? new Date(0);
+  const afterId = input.afterId ?? '';
+  const logs = await db.execute<{
+    id: string;
+    conversation_id: string;
+    created_at: Date;
+    updated_at: Date;
+    fields: unknown;
+    message_ids: string[];
+    contact_id: string;
+    name: string | null;
+    phone: string | null;
+    profile_fields: unknown;
+  }>(sql`
+    select pl.id::text as id, cv.id::text as conversation_id, pl.created_at,
+      date_trunc('milliseconds', pl.updated_at) as updated_at, pl.fields,
+      pl.message_ids::text[] as message_ids, ct.id::text as contact_id, ct.display_name as name, ct.phone,
+      coalesce(ct.profile_fields, '{}'::jsonb) as profile_fields
+    from project_logs pl
+    join conversations cv on cv.id = pl.conversation_id
+    join contacts ct on ct.id = cv.contact_id
+    where (date_trunc('milliseconds', pl.updated_at), pl.id::text) > (${afterAt}, ${afterId})
+    order by date_trunc('milliseconds', pl.updated_at), pl.id::text
+    limit ${limit}`);
+  if (logs.rows.length === 0) return [];
+
+  const ids = logs.rows.map((r) => r.id);
+  const media = await db.execute<{
+    log_id: string;
+    type: string;
+    key: string;
+    mime: string;
+    sent_at: Date;
+  }>(sql`
+    select pl.id::text as log_id, a->>'type' as type, a->>'storage_key' as key,
+      coalesce(a->>'mime', case when a->>'type' = 'video' then 'video/mp4' else 'image/jpeg' end) as mime,
+      coalesce(m.sent_at, m.created_at) as sent_at
+    from project_logs pl
+    join messages m on m.id = any(pl.message_ids)
+    cross join lateral jsonb_array_elements(
+      case when jsonb_typeof(m.attachments) = 'array' then m.attachments else '[]'::jsonb end) a
+    where pl.id::text = any(string_to_array(${ids.join(',')}, ',')) and a->>'type' in ('image', 'video')
+      and coalesce(a->>'storage_key', '') <> ''
+    order by pl.id, coalesce(m.sent_at, m.created_at), m.id`);
+  const byLog = new Map<string, { images: VuaThauMedia[]; videos: VuaThauMedia[] }>();
+  for (const r of media.rows) {
+    const entry = byLog.get(r.log_id) ?? { images: [], videos: [] };
+    const item = { key: r.key, mime: r.mime, sent_at: iso(r.sent_at) };
+    (r.type === 'video' ? entry.videos : entry.images).push(item);
+    byLog.set(r.log_id, entry);
+  }
+
+  return logs.rows.map((r) => ({
+    id: r.id,
+    conversation_id: r.conversation_id,
+    created_at: iso(r.created_at),
+    updated_at: iso(r.updated_at),
+    fields: Array.isArray(r.fields) ? (r.fields as VuaThauField[]) : [],
+    contact: {
+      id: r.contact_id,
+      name: r.name ?? '',
+      phone: r.phone ?? '',
+      profile_fields: (r.profile_fields ?? {}) as VuaThauContact['profile_fields'],
+    },
+    images: byLog.get(r.id)?.images ?? [],
+    videos: byLog.get(r.id)?.videos ?? [],
+  }));
+}
+
+/** Thông tin khách theo id (tối đa 200 id / lần). Id lạ / không có ⇒ bỏ qua. */
+export async function exportContacts(db: DbLike, ids: string[]): Promise<Record<string, VuaThauContact>> {
+  const wanted = [...new Set(ids.map((s) => s.trim()).filter((s) => /^[0-9a-f-]{36}$/i.test(s)))].slice(
+    0,
+    VUATHAU_EXPORT_MAX_LIMIT,
+  );
+  if (wanted.length === 0) return {};
+  const rows = await db.execute<{
+    id: string;
+    name: string | null;
+    phone: string | null;
+    email: string | null;
+    avatar: string | null;
+    tags: string[] | null;
+    notes: string | null;
+    profile_fields: unknown;
+    updated_at: Date;
+  }>(sql`
+    select id::text as id, display_name as name, phone, email, avatar_url as avatar, tags, notes,
+      coalesce(profile_fields, '{}'::jsonb) as profile_fields, updated_at
+    from contacts where id::text = any(string_to_array(${wanted.join(',')}, ','))`);
+  const out: Record<string, VuaThauContact> = {};
+  for (const r of rows.rows) {
+    out[r.id] = {
+      id: r.id,
+      name: r.name ?? '',
+      phone: r.phone ?? '',
+      email: r.email ?? '',
+      avatar: r.avatar ?? '',
+      tags: r.tags ?? [],
+      notes: r.notes ?? '',
+      profile_fields: (r.profile_fields ?? {}) as VuaThauContact['profile_fields'],
+      updated_at: iso(r.updated_at),
+    };
+  }
+  return out;
+}
+
+/**
+ * File `key` có phải ảnh / video đính trong tin thuộc một nhật ký công trình không — API tải file cho Vua Thầu chỉ
+ * mở được các file này (không đọc được file khác trong kho).
+ */
+export async function isProjectLogMedia(db: DbLike, key: string): Promise<{ mime: string } | null> {
+  if (!key || key.length > 512) return null;
+  const rows = await db.execute<{ mime: string }>(sql`
+    select coalesce(a->>'mime', 'application/octet-stream') as mime
+    from project_logs pl
+    join messages m on m.id = any(pl.message_ids)
+    cross join lateral jsonb_array_elements(
+      case when jsonb_typeof(m.attachments) = 'array' then m.attachments else '[]'::jsonb end) a
+    where a->>'storage_key' = ${key} and a->>'type' in ('image', 'video')
+    limit 1`);
+  return rows.rows[0] ?? null;
+}
+
+// ---------- Báo sang Vua Thầu ----------
+
+export interface VuaThauNotifier {
+  /** Báo các nhật ký công trình vừa ghi. KHÔNG BAO GIỜ ném (lỗi chỉ log warn). */
+  notify(projectLogIds: string[]): Promise<void>;
+}
+
+export interface VuaThauNotifierOptions {
+  /** VUATHAU_NOTIFY_URL, vd http://vtnt-api:8080/api/v1/integrations/uniinbox/notify (mạng nội bộ). */
+  url: string;
+  /** VUATHAU_NOTIFY_SECRET: khoá ký HMAC-SHA256. */
+  secret: string;
+  logger: { warn(obj: Record<string, unknown>, msg: string): void };
+  fetch?: typeof fetch;
+  /** Số lần thử (mặc định 3) và thời gian chờ giữa các lần (ms, mặc định 1000 ⇒ 1s, 3s). */
+  attempts?: number;
+  backoffMs?: number;
+  timeoutMs?: number;
+  now?: () => Date;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** Chữ ký: hex(HMAC-SHA256(secret, `${timestamp}.${body}`)) — Vua Thầu kiểm và từ chối lời báo cũ hơn 5 phút. */
+export function signVuaThau(secret: string, timestamp: string, body: string): string {
+  return createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
+}
+
+export function createVuaThauNotifier(opts: VuaThauNotifierOptions): VuaThauNotifier {
+  const doFetch = opts.fetch ?? fetch;
+  const attempts = opts.attempts ?? 3;
+  const backoff = opts.backoffMs ?? 1000;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  return {
+    async notify(ids) {
+      if (ids.length === 0) return;
+      const timestamp = String(Math.floor((opts.now?.() ?? new Date()).getTime() / 1000));
+      const body = JSON.stringify({ event: 'project_logs.created', ids });
+      const signature = signVuaThau(opts.secret, timestamp, body);
+      for (let i = 0; i < attempts; i++) {
+        try {
+          const res = await doFetch(opts.url, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-uniinbox-timestamp': timestamp,
+              'x-uniinbox-signature': `sha256=${signature}`,
+            },
+            body,
+            signal: AbortSignal.timeout(opts.timeoutMs ?? 5000),
+          });
+          if (res.ok) return;
+          // 4xx (sai khoá, sai định dạng): thử lại cũng không được
+          if (res.status >= 400 && res.status < 500) {
+            opts.logger.warn(
+              { status: res.status, count: ids.length },
+              'Vua Thầu từ chối lời báo nhật ký công trình',
+            );
+            return;
+          }
+        } catch (error) {
+          if (i === attempts - 1) {
+            opts.logger.warn(
+              { err: error instanceof Error ? error.message : String(error), count: ids.length },
+              'Không báo được Vua Thầu (Vua Thầu sẽ tự lấy bù)',
+            );
+            return;
+          }
+        }
+        if (i < attempts - 1) await sleep(backoff * (2 * i + 1));
+      }
+      opts.logger.warn({ count: ids.length }, 'Không báo được Vua Thầu (Vua Thầu sẽ tự lấy bù)');
+    },
+  };
+}

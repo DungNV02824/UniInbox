@@ -14,6 +14,7 @@ export * from './contact-tags/service';
 export * from './contacts/profile-fields';
 export * from './contacts/capture';
 export * from './project-logs/service';
+export * from './integrations/vuathau';
 export * from './channels/service';
 export * from './channels/delete';
 export * from './channels/default-chatbot';

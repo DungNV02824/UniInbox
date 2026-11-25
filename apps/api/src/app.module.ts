@@ -20,6 +20,7 @@ import { ContactTagsModule } from './modules/contact-tags/contact-tags.module';
 import { MessengerModule } from './modules/connectors/messenger/messenger.module';
 import { HealthModule } from './modules/health/health.module';
 import { InboxModule } from './modules/inbox/inbox.module';
+import { IntegrationsModule } from './modules/integrations/integrations.module';
 import { MediaModule } from './modules/media/media.module';
 import { PublicConfigModule } from './modules/public-config/public-config.module';
 import { RealtimeModule } from './modules/realtime/realtime.module';
@@ -73,6 +74,7 @@ export class AppModule {
         ChatbotsModule,
         ContactTagsModule,
         SettingsModule,
+        IntegrationsModule,
       ],
       providers: [{ provide: APP_FILTER, useClass: AllExceptionsFilter }],
     };

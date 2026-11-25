@@ -32,6 +32,7 @@ import type { PipelineLogger } from '../pipeline/types';
 import type { RealtimePublisher } from '../realtime';
 import { applyCapturedFields, fallbackPhoneFromTexts, normalizeVnPhone } from '../contacts/capture';
 import { recordProjectLogs } from '../project-logs/service';
+import type { VuaThauNotifier } from '../integrations/vuathau';
 import { toChatbotConfig } from './config';
 import type { ReengageGuidance } from './prompt';
 import {
@@ -276,6 +277,8 @@ export interface AiRuntimeDeps {
   config: AiRuntimeConfig;
   /** Lark mặc định từ env (LARK_WEBHOOK_URL / LARK_WEBHOOK_SECRET) khi app_settings.lark chưa có. */
   larkFallback?: LarkFallback | null;
+  /** Báo Vua Thầu khi bot ghi nhật ký công trình (VUATHAU_NOTIFY_URL); thiếu ⇒ không báo. */
+  vuathau?: VuaThauNotifier | null;
   fetch?: typeof fetch;
   /** Ngẫu nhiên [0,1) cho giãn bong bóng (test cố định). */
   random?: () => number;
@@ -1066,6 +1069,8 @@ async function recordProjectLogsSafe(
     });
     if (ids.length === 0) return;
     deps.logger.info({ conversationId, count: ids.length }, 'Bot ghi nhật ký công trình');
+    // Vua Thầu nhận báo thì gọi API đọc lấy hồ sơ; không chờ (notify tự thử lại, không ném)
+    void deps.vuathau?.notify(ids);
     await emitConversationUpdated(db, deps, conversationId);
   } catch (error) {
     deps.logger.warn({ conversationId, err: errorText(error) }, 'Không ghi được nhật ký công trình');

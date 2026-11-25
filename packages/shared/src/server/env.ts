@@ -206,6 +206,13 @@ export const envSchema = z
     VAPID_PUBLIC_KEY: optional(z.string()),
     VAPID_PRIVATE_KEY: optional(z.string()),
 
+    // ===== Vua Thầu (hồ sơ công trình CTV) =====
+    /** Khoá API đọc riêng cho Vua Thầu (GET /integrations/vuathau/*). Trống ⇒ tắt API. */
+    VUATHAU_API_KEY: optional(z.string().min(32, 'VUATHAU_API_KEY phải dài ít nhất 32 ký tự')),
+    /** Bot ghi nhật ký công trình ⇒ worker báo sang địa chỉ này (mạng nội bộ). Trống ⇒ không báo. */
+    VUATHAU_NOTIFY_URL: optional(httpUrl()),
+    VUATHAU_NOTIFY_SECRET: optional(z.string().min(32, 'VUATHAU_NOTIFY_SECRET phải dài ít nhất 32 ký tự')),
+
     // ===== Giám sát =====
     SENTRY_DSN: optional(httpUrl()),
 
