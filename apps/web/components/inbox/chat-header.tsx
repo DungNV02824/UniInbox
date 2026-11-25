@@ -11,7 +11,7 @@ import { contactTagsOf } from '@/lib/contact-tags';
 import { useUpdateConversation } from '@/lib/inbox-queries';
 import { AssigneeSelect } from './assignee-select';
 import { ChannelLabel } from './channel-label';
-import { ChatbotSelect } from './chatbot-controls';
+import { BotReplyStatusBadge, ChatbotSelect } from './chatbot-controls';
 import { ContactTagChips } from './contact-tag-chips';
 import { SendWindowClock } from './send-window-clock';
 
@@ -82,6 +82,7 @@ export function ChatHeader({
       <div className="flex flex-wrap items-center gap-2">
         <Feature flag="featureAiEnabled">
           <ChatbotSelect conversation={c} />
+          <BotReplyStatusBadge conversation={c} />
         </Feature>
         <SendWindowClock conversationId={c.id} info={sendWindow} />
         {sendWindow.tag === 'HUMAN_AGENT' && (

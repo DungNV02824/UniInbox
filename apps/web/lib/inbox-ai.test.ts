@@ -6,7 +6,10 @@ import {
   aiPausedText,
   CHATBOT_LOCKED_HINT,
   BOT_CONTINUES_DURING_HANDOFF_TEXT,
+  BOT_REPLYING_LABEL,
+  BOT_STOPPED_LABEL,
   botContinuesDuringHandoff,
+  botReplyStatus,
   botSenderLabel,
   chatbotChipState,
   chatbotControlState,
@@ -300,6 +303,58 @@ describe('Cần người mà bot vẫn trả lời (aiHandoffMode continue)', ()
     expect(chatbotChipState(conv({ chatbot: null, aiMode: 'auto' }), NOW)).toBe('off');
     // Biểu tượng "Cần người" vẫn hiện.
     expect(conversationAiState(conv({ ...pending, chatbot: CONT, aiMode: 'auto' }), NOW)).toBe('handoff');
+  });
+});
+
+describe('botReplyStatus: nhãn "bot có đang trả lời không" ở đầu khung chat', () => {
+  const CONT = { ...BOT, aiHandoffContinues: true };
+  const pending = { status: 'pending_human' as const, handoff: HANDOFF };
+  const PAUSED = '2026-11-09T08:30:00.000Z';
+
+  it('không gắn bot ⇒ null', () => {
+    expect(botReplyStatus(conv({ chatbot: null, aiMode: 'off' }), NOW, true)).toBeNull();
+  });
+
+  it('bot bật ⇒ "Bot đang trả lời" (xanh)', () => {
+    const s = botReplyStatus(conv({ chatbot: BOT, aiMode: 'auto' }), NOW, true);
+    expect(s).toMatchObject({ tone: 'on', label: BOT_REPLYING_LABEL });
+  });
+
+  it('chờ người nhưng bot đặt "vẫn trả lời" ⇒ vẫn "Bot đang trả lời"', () => {
+    const s = botReplyStatus(conv({ ...pending, chatbot: CONT, aiMode: 'auto' }), NOW, true);
+    expect(s).toMatchObject({ tone: 'on', label: BOT_REPLYING_LABEL });
+    expect(s?.title).toContain('chờ nhân viên');
+  });
+
+  it('chuyển người làm bot dừng (từ khóa / chế độ dừng) ⇒ "Bot đang dừng: chờ nhân viên" + tên nút xong của bot', () => {
+    const bot = { ...CONT, handoffResolveLabel: 'Đã chuyển tiền' };
+    const s = botReplyStatus(conv({ ...pending, chatbot: bot, aiMode: 'off' }), NOW, true);
+    expect(s).toMatchObject({ tone: 'off', label: `${BOT_STOPPED_LABEL}: chờ nhân viên` });
+    expect(s?.title).toContain('"Đã chuyển tiền"');
+  });
+
+  it('tạm dừng vì nhân viên vừa nhắn ⇒ vàng, có giờ chạy lại; dừng hẳn ⇒ xám', () => {
+    const paused = botReplyStatus(conv({ chatbot: BOT, aiMode: 'auto', aiPausedUntil: PAUSED }), NOW, true);
+    expect(paused?.tone).toBe('paused');
+    expect(paused?.label).toMatch(/^Bot tạm dừng đến \d{2}:\d{2}$/);
+    expect(paused?.title).toContain('Tiếp tục AI');
+    const stopped = botReplyStatus(
+      conv({ chatbot: BOT, aiMode: 'auto', aiPausedUntil: AI_PAUSED_INDEFINITELY_ISO }),
+      NOW,
+      true,
+    );
+    expect(stopped).toMatchObject({ tone: 'off', label: `${BOT_STOPPED_LABEL}: nhân viên đã nhắn` });
+  });
+
+  it('bot tắt cho hội thoại ⇒ "Bot đang dừng" + gợi ý "Bật lại"', () => {
+    const s = botReplyStatus(conv({ chatbot: BOT, aiMode: 'off' }), NOW, true);
+    expect(s).toMatchObject({ tone: 'off', label: BOT_STOPPED_LABEL });
+    expect(s?.title).toContain('Bật lại');
+  });
+
+  it('công tắc AI chung tắt ⇒ dừng dù bot đang bật', () => {
+    const s = botReplyStatus(conv({ chatbot: BOT, aiMode: 'auto' }), NOW, false);
+    expect(s).toMatchObject({ tone: 'off', label: `${BOT_STOPPED_LABEL}: AI đang tắt` });
   });
 });
 

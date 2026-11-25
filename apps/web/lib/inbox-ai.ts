@@ -83,6 +83,68 @@ export function chatbotChipState(c: AiFields, now: number): 'active' | 'paused' 
   return isAiPaused(c, now) ? 'paused' : 'active';
 }
 
+/** Nhãn "bot có đang trả lời không" cạnh ô chọn Chatbot ở đầu khung chat. */
+export interface BotReplyStatus {
+  /** 'on' xanh lá (đang trả lời), 'paused' vàng (tạm dừng, sẽ tự chạy lại), 'off' xám (đang dừng). */
+  tone: 'on' | 'paused' | 'off';
+  /** Chữ ngắn trên nhãn. */
+  label: string;
+  /** Giải thích đầy đủ (tooltip / đọc màn hình): vì sao, và bấm gì để bot trả lời lại. */
+  title: string;
+}
+
+export const BOT_REPLYING_LABEL = 'Bot đang trả lời';
+export const BOT_STOPPED_LABEL = 'Bot đang dừng';
+
+/**
+ * Bot của hội thoại có đang trả lời khách không — cùng quy tắc với chip 🤖 ở danh sách (chatbotChipState), cộng thêm
+ * công tắc AI chung (`aiEnabled` false ⇒ không bot nào trả lời). Không gắn bot ⇒ null (ô chọn đã ghi "Tắt").
+ */
+export function botReplyStatus(c: AiFields, now: number, aiEnabled: boolean): BotReplyStatus | null {
+  if (!c.chatbot) return null;
+  if (!aiEnabled) {
+    return {
+      tone: 'off',
+      label: `${BOT_STOPPED_LABEL}: AI đang tắt`,
+      title:
+        'Công tắc AI chung đang tắt nên không bot nào trả lời khách — bấm "Bật lại AI" ở đầu danh sách hội thoại',
+    };
+  }
+  const state = chatbotChipState(c, now);
+  if (state === 'active') {
+    return {
+      tone: 'on',
+      label: BOT_REPLYING_LABEL,
+      title: botContinuesDuringHandoff(c)
+        ? 'Bot vẫn trả lời khách trong lúc chờ nhân viên xử lý'
+        : 'Bot sẽ tự trả lời các tin nhắn mới của khách',
+    };
+  }
+  if (state === 'paused') {
+    const until = c.aiPausedUntil!;
+    const indefinite = isAiPausedIndefinitely(until);
+    return {
+      tone: indefinite ? 'off' : 'paused',
+      label: indefinite
+        ? `${BOT_STOPPED_LABEL}: nhân viên đã nhắn`
+        : `Bot tạm dừng đến ${pauseEndLabel(until, new Date(now))}`,
+      title: `${aiPausedText(until, now)} — bấm "Tiếp tục AI" để bot trả lời ngay`,
+    };
+  }
+  if (c.status === 'pending_human') {
+    return {
+      tone: 'off',
+      label: `${BOT_STOPPED_LABEL}: chờ nhân viên`,
+      title: `Bot dừng vì hội thoại đã chuyển cho nhân viên — bấm "${handoffButtonLabels(c.chatbot).resolve}" để bot trả lời lại`,
+    };
+  }
+  return {
+    tone: 'off',
+    label: BOT_STOPPED_LABEL,
+    title: 'Bot đang tắt cho hội thoại này — bấm "Bật lại" để bot trả lời tiếp',
+  };
+}
+
 /**
  * Trạng thái AI hiển thị của hội thoại:
  * - 'handoff': đang chờ người thật (pending_human);
@@ -102,7 +164,7 @@ export function conversationAiState(c: AiFields, now: number): ConversationAiSta
  * Trạng thái ô "Chatbot" ở đầu khung chat:
  * - 'handoff': đang chờ người thật ⇒ khóa ô chọn (bấm "Đã xong, trả lại cho AI" để bật lại bot);
  * - 'on': có bot và ai_mode auto (bot đang lo — kể cả đang tạm dừng ngắn hạn);
- * - 'off': còn gắn bot nhưng ai_mode off (ví dụ sau "Xong" hoặc sau khi chuyển người) ⇒ "Bot đang tắt — Bật lại";
+ * - 'off': còn gắn bot nhưng ai_mode off (ví dụ sau "Xong" hoặc sau khi chuyển người) ⇒ nút "Bật lại" (chữ "Bot đang dừng" ở BotReplyStatusBadge);
  * - 'none': chưa gắn bot.
  */
 export type ChatbotControlState = 'handoff' | 'on' | 'off' | 'none';

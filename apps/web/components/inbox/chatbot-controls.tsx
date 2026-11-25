@@ -18,13 +18,15 @@ import { HANDOFF_REJECT_LABEL, isAiPausedIndefinitely, type ConversationSummary 
 import { AiOutageResumeButton } from '@/components/inbox/ai-outage';
 import { HandoffRejectDialog } from '@/components/inbox/handoff-reject-dialog';
 import { Button } from '@/components/ui/button';
-import { AI_OUTAGE_RESUME_NOW_LABEL } from '@/lib/ai-outage';
+import { AI_OUTAGE_RESUME_NOW_LABEL, aiOutageView } from '@/lib/ai-outage';
 import { useAuth } from '@/lib/auth';
 import { useHandoffBannerCollapsed } from '@/lib/handoff-banner-pref';
 import { canRejectHandoff } from '@/lib/handoff-reject';
 import {
   aiPausedText,
   botContinuesDuringHandoff,
+  botReplyStatus,
+  type BotReplyStatus,
   chatbotControlState,
   chatbotLockedHint,
   chatbotSelectOptions,
@@ -40,6 +42,7 @@ import {
   useChatbotOptions,
   useRejectHandoff,
   useResolveHandoff,
+  useAiOutageStatus,
   useResumeAi,
   useSetConversationChatbot,
 } from '@/lib/inbox-ai-queries';
@@ -52,7 +55,7 @@ const SUMMARY_CLAMP_CHARS = 140;
 
 /**
  * Ô chọn nổi bật "🤖 Chatbot: Tắt / <tên bot>" ở đầu khung chat. Chỉ tô "đang bật" khi ai_mode auto; còn gắn
- * bot mà ai_mode off (sau "Xong" / chuyển người) ⇒ "Bot đang tắt — Bật lại". Đang chờ người ⇒ khóa ô chọn
+ * bot mà ai_mode off (sau "Xong" / chuyển người) ⇒ nút "Bật lại" (chữ "Bot đang dừng" ở BotReplyStatusBadge). Đang chờ người ⇒ khóa ô chọn
  * (bot đặt "vẫn trả lời khách" thì vẫn tô "đang bật").
  */
 export function ChatbotSelect({ conversation: c }: { conversation: ConversationSummary }) {
@@ -117,9 +120,9 @@ export function ChatbotSelect({ conversation: c }: { conversation: ConversationS
           </option>
         ))}
       </select>
+      {/* Trạng thái "Bot đang dừng" đã hiện ở nhãn BotReplyStatusBadge bên cạnh ⇒ ở đây chỉ còn nút bật lại. */}
       {botOff && (
         <span className="flex shrink-0 items-center gap-1 whitespace-nowrap">
-          <span className="text-muted-foreground">Bot đang tắt —</span>
           {canReEnable ? (
             <button
               type="button"
@@ -153,6 +156,41 @@ export function ChatbotSelect({ conversation: c }: { conversation: ConversationS
         </button>
       )}
     </label>
+  );
+}
+
+const BOT_STATUS_TONE: Record<BotReplyStatus['tone'], { box: string; dot: string }> = {
+  on: { box: 'border-emerald-200 bg-emerald-50 text-emerald-800', dot: 'bg-emerald-500' },
+  paused: { box: 'border-amber-200 bg-amber-50 text-amber-800', dot: 'bg-amber-500' },
+  off: { box: 'border-red-200 bg-red-50 text-red-700', dot: 'bg-red-500' },
+};
+
+/**
+ * Nhãn cạnh ô chọn Chatbot: "Bot đang trả lời" (xanh) / "Bot tạm dừng đến HH:mm" (vàng) / "Bot đang dừng: <lý do>"
+ * (đỏ). Rê chuột ⇒ giải thích và nút cần bấm để bot trả lời lại. Không gắn bot ⇒ không hiện.
+ */
+export function BotReplyStatusBadge({ conversation: c }: { conversation: ConversationSummary }) {
+  const now = useNow(30_000);
+  const outage = useAiOutageStatus();
+  const status = botReplyStatus(c, now, aiOutageView(outage.data).aiEnabled);
+  if (!status) return null;
+  const tone = BOT_STATUS_TONE[status.tone];
+  return (
+    <span
+      role="status"
+      title={status.title}
+      className={cn(
+        'flex h-8 max-w-full min-w-0 items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold',
+        tone.box,
+      )}
+    >
+      <span
+        className={cn('size-2 shrink-0 rounded-full', tone.dot, status.tone === 'on' && 'animate-pulse')}
+        aria-hidden
+      />
+      <span className="truncate">{status.label}</span>
+      <span className="sr-only">. {status.title}</span>
+    </span>
   );
 }
 
