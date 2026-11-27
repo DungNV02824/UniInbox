@@ -175,19 +175,93 @@ export async function exportContacts(db: DbLike, ids: string[]): Promise<Record<
   return out;
 }
 
+// Fanpage CTV: kênh đã có nhật ký công trình (Cập nhật công trình, Vua Thầu...) — tự nhận, không cần cấu hình.
+const CTV_CHANNELS = sql`(select distinct cv2.channel_account_id from project_logs pl2
+  join conversations cv2 on cv2.id = pl2.conversation_id)`;
+
+/** Một tin khách có ảnh trên fanpage CTV (kể cả tin bot KHÔNG ghi vào nhật ký công trình). */
+export interface VuaThauPhotoMessage {
+  id: string;
+  conversation_id: string;
+  sent_at: string;
+  /** Tin đã nằm trong một nhật ký công trình (Vua Thầu nhập theo nhật ký) */
+  in_project_log: boolean;
+  contact: VuaThauProjectLog['contact'];
+  images: Array<{ key: string; mime: string }>;
+}
+
 /**
- * File `key` có phải ảnh / video đính trong tin thuộc một nhật ký công trình không — API tải file cho Vua Thầu chỉ
- * mở được các file này (không đọc được file khác trong kho).
+ * Tin khách có ảnh (đã lưu vào kho) trên fanpage CTV, gửi từ `since`, tăng dần theo (sent_at làm tròn mili giây, id),
+ * sau mốc (afterAt, afterId), tối đa `limit` (1..500). Chatbot chỉ ghi nhật ký khi AI nhận ra công trình (bỏ sót
+ * ~40% tin có ảnh): Vua Thầu dùng danh sách này để gom ảnh bị sót thành hồ sơ "Chờ phân loại".
+ */
+export async function exportPhotoMessages(
+  db: DbLike,
+  input: { since: Date; afterAt?: Date | null; afterId?: string | null; limit: number },
+): Promise<VuaThauPhotoMessage[]> {
+  const limit = Math.min(Math.max(1, Math.trunc(input.limit) || 1), 500);
+  const afterAt = input.afterAt ?? new Date(0);
+  const afterId = input.afterId ?? '';
+  const rows = await db.execute<{
+    id: string;
+    conversation_id: string;
+    sent_at: Date;
+    in_log: boolean;
+    contact_id: string;
+    name: string | null;
+    phone: string | null;
+    profile_fields: unknown;
+    images: Array<{ key: string; mime: string }> | null;
+  }>(sql`
+    select m.id::text as id, cv.id::text as conversation_id, date_trunc('milliseconds', m.sent_at) as sent_at,
+      exists (select 1 from project_logs pl where m.id = any(pl.message_ids)) as in_log,
+      ct.id::text as contact_id, ct.display_name as name, ct.phone,
+      coalesce(ct.profile_fields, '{}'::jsonb) as profile_fields,
+      (select jsonb_agg(jsonb_build_object('key', a->>'storage_key', 'mime', coalesce(a->>'mime', 'image/jpeg')))
+        from jsonb_array_elements(m.attachments) a
+        where a->>'type' = 'image' and coalesce(a->>'storage_key', '') <> '') as images
+    from messages m
+    join conversations cv on cv.id = m.conversation_id
+    join contacts ct on ct.id = cv.contact_id
+    where cv.channel_account_id in ${CTV_CHANNELS}
+      and m.sender_type = 'customer'
+      and m.attachments @> '[{"type":"image"}]'::jsonb
+      and m.sent_at >= ${input.since}
+      and (date_trunc('milliseconds', m.sent_at), m.id::text) > (${afterAt}, ${afterId})
+    order by date_trunc('milliseconds', m.sent_at), m.id::text
+    limit ${limit}`);
+  return rows.rows
+    .filter((r) => (r.images ?? []).length > 0)
+    .map((r) => ({
+      id: r.id,
+      conversation_id: r.conversation_id,
+      sent_at: iso(r.sent_at),
+      in_project_log: Boolean(r.in_log),
+      contact: {
+        id: r.contact_id,
+        name: r.name ?? '',
+        phone: r.phone ?? '',
+        profile_fields: (r.profile_fields ?? {}) as VuaThauContact['profile_fields'],
+      },
+      images: r.images ?? [],
+    }));
+}
+
+/**
+ * File `key` có phải ảnh / video khách gửi trên fanpage CTV không (gồm mọi file của nhật ký công trình) — API tải
+ * file cho Vua Thầu chỉ mở được các file này (không đọc được file của fanpage khác trong kho).
  */
 export async function isProjectLogMedia(db: DbLike, key: string): Promise<{ mime: string } | null> {
   if (!key || key.length > 512) return null;
   const rows = await db.execute<{ mime: string }>(sql`
     select coalesce(a->>'mime', 'application/octet-stream') as mime
-    from project_logs pl
-    join messages m on m.id = any(pl.message_ids)
+    from messages m
+    join conversations cv on cv.id = m.conversation_id
     cross join lateral jsonb_array_elements(
       case when jsonb_typeof(m.attachments) = 'array' then m.attachments else '[]'::jsonb end) a
-    where a->>'storage_key' = ${key} and a->>'type' in ('image', 'video')
+    where cv.channel_account_id in ${CTV_CHANNELS}
+      and m.attachments @> jsonb_build_array(jsonb_build_object('storage_key', ${key}::text))
+      and a->>'storage_key' = ${key} and a->>'type' in ('image', 'video')
     limit 1`);
   return rows.rows[0] ?? null;
 }

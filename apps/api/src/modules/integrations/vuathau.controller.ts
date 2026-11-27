@@ -4,10 +4,12 @@
 import { timingSafeEqual } from 'node:crypto';
 import {
   exportContacts,
+  exportPhotoMessages,
   exportProjectLogs,
   isProjectLogMedia,
   type MediaStorage,
   type VuaThauContact,
+  type VuaThauPhotoMessage,
   type VuaThauProjectLog,
 } from '@dezon/core';
 import type { Db } from '@dezon/db';
@@ -68,6 +70,36 @@ export class VuaThauController {
     return { items };
   }
 
+  /**
+   * Tin khách có ảnh trên fanpage CTV gửi từ `since` (ISO, bắt buộc), sau mốc (after_at, after_id); limit 1..500
+   * (mặc định 200). Có cờ in_project_log: Vua Thầu gom tin bot không ghi thành hồ sơ "Chờ phân loại".
+   */
+  @Public()
+  @Get('photo-messages')
+  async photoMessages(
+    @Headers('authorization') authorization: string | undefined,
+    @Query('since') since?: string,
+    @Query('after_at') afterAt?: string,
+    @Query('after_id') afterId?: string,
+    @Query('limit') limit?: string,
+  ): Promise<{ items: VuaThauPhotoMessage[] }> {
+    this.check(authorization);
+    const from = new Date(since ?? '');
+    if (Number.isNaN(from.getTime())) throw new BadRequestException('since không hợp lệ');
+    let at: Date | null = null;
+    if (afterAt) {
+      at = new Date(afterAt);
+      if (Number.isNaN(at.getTime())) throw new BadRequestException('after_at không hợp lệ');
+    }
+    const items = await exportPhotoMessages(this.db, {
+      since: from,
+      afterAt: at,
+      afterId: afterId ?? '',
+      limit: Number(limit ?? 200) || 200,
+    });
+    return { items };
+  }
+
   /** Thông tin khách theo id (ids=a,b,c; tối đa 200). */
   @Public()
   @Get('contacts')
@@ -79,7 +111,7 @@ export class VuaThauController {
     return { items: await exportContacts(this.db, (ids ?? '').split(',')) };
   }
 
-  /** Tải 1 ảnh / video thuộc nhật ký công trình (key = storage_key trong project-logs). File khác ⇒ 404. */
+  /** Tải 1 ảnh / video khách gửi trên fanpage CTV (key = storage_key). File khác ⇒ 404. */
   @Public()
   @Get('media')
   async media(
