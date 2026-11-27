@@ -31,7 +31,7 @@ function fakeFetch(status: number, body: unknown, opts: { raw?: string; throws?:
 }
 
 describe('buildHandoffLarkCard', () => {
-  it('thẻ đỏ có Khách/Kênh/Lý do/Tóm tắt (đã escape) và nút mở hội thoại', () => {
+  it('thẻ đỏ có Khách/Kênh/Tóm tắt (đã escape), KHÔNG có dòng Lý do, và nút mở hội thoại', () => {
     const card = buildHandoffLarkCard(input);
     expect(card.msg_type).toBe('interactive');
     const json = JSON.stringify(card);
@@ -41,8 +41,19 @@ describe('buildHandoffLarkCard', () => {
     });
     expect(json).toContain('**Khách:**\\nNguyễn &#42;Văn&#42; A');
     expect(json).toContain('**Kênh:**\\nDezon Nội Thất');
-    expect(json).toContain('**Lý do:**');
-    expect(json).toContain('&lt;b&gt;');
+    expect(json).not.toContain('Lý do');
+    expect(json).not.toContain('Khách hỏi giảm giá / khuyến mãi');
+    expect(json).toContain('**Tóm tắt:**\\nKhách hỏi giảm giá tủ bếp &lt;b&gt;');
+  });
+
+  it('tóm tắt trống ⇒ dòng Tóm tắt dùng nhãn lý do (không để "—")', () => {
+    const json = JSON.stringify(buildHandoffLarkCard({ ...input, summary: '   ' }));
+    expect(json).toContain('**Tóm tắt:**\\nKhách hỏi giảm giá / khuyến mãi');
+    expect(json).not.toContain('Lý do');
+  });
+
+  it('nút mở hội thoại', () => {
+    const json = JSON.stringify(buildHandoffLarkCard(input));
     expect(json).toContain('"url":"https://inbox.dezon.vn/inbox/abc"');
     expect(json).toContain('Mở hội thoại');
   });

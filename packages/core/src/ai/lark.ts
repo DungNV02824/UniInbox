@@ -6,7 +6,10 @@ import type { LarkConfig } from './settings';
 export interface HandoffCardInput {
   contactName: string;
   channelName: string;
-  /** Nhãn tiếng Việt (HANDOFF_REASON_LABELS[reasonCode]). */
+  /**
+   * Nhãn tiếng Việt (HANDOFF_REASON_LABELS[reasonCode]). KHÔNG hiện thành dòng riêng trên thẻ; chỉ dùng thay Tóm tắt
+   * khi tóm tắt trống.
+   */
   reasonLabel: string;
   summary: string;
   /** `${APP_URL}/inbox/<conversationId>` */
@@ -62,8 +65,8 @@ export const LARK_BOT_CONTINUES_TITLE = '🔔 Khách cần nhân viên — bot v
 
 /**
  * Thẻ Lark: header (đỏ "🔔 Cần người xử lý" / vàng "🔔 Khách cần nhân viên — bot vẫn đang trả lời" (botContinues) /
- * cam "⏰ Nhắc lại: chưa ai nhận" / xanh "Thử kết nối Lark"), các dòng Khách, Kênh, Lý do, Tóm tắt (lark_md,
- * đã escape), nút "Mở hội thoại" (url = conversationUrl).
+ * cam "⏰ Nhắc lại: chưa ai nhận" / xanh "Thử kết nối Lark"), các dòng Khách, Kênh, Tóm tắt (lark_md, đã escape;
+ * không có dòng "Lý do"), nút "Mở hội thoại" (url = conversationUrl).
  */
 export function buildHandoffLarkCard(input: HandoffCardInput): LarkCardMessage {
   const header = input.test
@@ -79,8 +82,8 @@ export function buildHandoffLarkCard(input: HandoffCardInput): LarkCardMessage {
       fields: [
         mdField('Khách', input.contactName, true),
         mdField('Kênh', input.channelName, true),
-        mdField('Lý do', input.reasonLabel, false),
-        mdField('Tóm tắt', input.summary, false),
+        // Không hiện "Lý do" (nhãn phân loại hay lạc đề — chủ sản phẩm 27/11): chỉ Tóm tắt; tóm tắt trống mới dùng nhãn.
+        mdField('Tóm tắt', input.summary.trim() || input.reasonLabel, false),
       ],
     },
   ];
