@@ -126,6 +126,137 @@ export function buildHandoffLarkCard(input: HandoffCardInput): LarkCardMessage {
   };
 }
 
+/** Tiêu đề thẻ Lark "AI tạm ngừng" (một thẻ mỗi nhóm Lark cho cả đợt AI lỗi). */
+export const LARK_AI_OUTAGE_TITLE = '⚠️ AI tạm ngừng — bot không trả lời được';
+/** Tiêu đề thẻ Lark "AI hoạt động lại" (một thẻ cho mỗi nhóm đã nhận thẻ "AI tạm ngừng"). */
+export const LARK_AI_RECOVERED_TITLE = '✅ AI hoạt động lại — bot trả lời khách trở lại';
+/** Ghi chú thẻ "AI tạm ngừng": nhóm không nhận thêm thông báo tự động nào cho tới khi AI chạy lại. */
+export const LARK_AI_OUTAGE_QUIET_NOTE =
+  'Sẽ không báo thêm cho tới khi AI hoạt động lại — kể cả yêu cầu của khách. Trong lúc này vui lòng theo dõi trực tiếp trong hộp thư.';
+/** Độ dài tối đa lý do (lỗi gốc) trên thẻ "AI tạm ngừng". */
+const AI_OUTAGE_REASON_MAX = 200;
+
+/**
+ * Lý do ngắn cho thẻ "AI tạm ngừng" từ tóm tắt handoff (`Lỗi gọi AI: <message>`): HTTP 402 / hết tiền nạp trước ⇒
+ * "Hết tiền Gemini (HTTP 402) — cần nạp tiền tại AI Studio"; 429 ⇒ quá tải / vượt hạn mức; hết thời gian chờ; 5xx;
+ * lỗi mạng; còn lại ⇒ lỗi gốc (bỏ tiền tố "Lỗi gọi AI: ", gộp khoảng trắng, tối đa 200 ký tự). Chưa escape.
+ */
+export function describeAiOutageReason(summary: string): string {
+  const raw = summary
+    .replace(/^Lỗi gọi AI:\s*/, '')
+    .trim()
+    .replace(/\s+/g, ' ');
+  const status = Number(/Gemini HTTP (\d{3})/.exec(raw)?.[1] ?? NaN);
+  if (status === 402 || /prepay|credits? (are |is )?depleted|billing/i.test(raw)) {
+    return 'Hết tiền Gemini (HTTP 402) — cần nạp tiền tại AI Studio';
+  }
+  if (status === 429) return 'Gemini quá tải hoặc vượt hạn mức (HTTP 429)';
+  if (/^Hết thời gian chờ AI/i.test(raw)) return 'Gemini phản hồi quá chậm (hết thời gian chờ)';
+  if (status >= 500) return `Máy chủ Gemini đang lỗi (HTTP ${status})`;
+  if (/^Lỗi gọi Gemini:/.test(raw)) return 'Không kết nối được tới Gemini (lỗi mạng)';
+  if (!raw) return 'Lỗi gọi AI';
+  return raw.length > AI_OUTAGE_REASON_MAX ? `${raw.slice(0, AI_OUTAGE_REASON_MAX - 1)}…` : raw;
+}
+
+export interface AiOutageCardInput {
+  /** Lý do đã rút gọn (describeAiOutageReason). */
+  reason: string;
+  /** Giờ bắt đầu, đã định dạng (giờ Việt Nam). */
+  since: string;
+  /** `${APP_URL}/inbox` */
+  inboxUrl: string;
+}
+
+/**
+ * Thẻ Lark "AI tạm ngừng" — MỘT thẻ cho mỗi nhóm Lark khi AI lỗi phía AI (hết tiền, quá tải…), thay cho thẻ "Cần người"
+ * của từng hội thoại. Không nhắc khách cụ thể nào. Header đỏ thẫm, dòng Lý do + Bắt đầu lúc (lark_md, đã escape), ghi
+ * chú hội thoại chuyển "Cần người" và tự trả lại cho bot + LARK_AI_OUTAGE_QUIET_NOTE, nút "Mở hộp thư".
+ */
+export function buildAiOutageLarkCard(input: AiOutageCardInput): LarkCardMessage {
+  return {
+    msg_type: 'interactive',
+    card: {
+      config: { wide_screen_mode: true },
+      header: { title: { tag: 'plain_text', content: LARK_AI_OUTAGE_TITLE }, template: 'carmine' },
+      elements: [
+        {
+          tag: 'div',
+          fields: [mdField('Lý do', input.reason, false), mdField('Bắt đầu lúc', input.since, true)],
+        },
+        {
+          tag: 'div',
+          text: {
+            tag: 'lark_md',
+            content:
+              'Các hội thoại bot không trả lời được sẽ chuyển sang **"Cần người"** và **tự trả lại cho bot** khi AI hoạt động lại.',
+          },
+        },
+        { tag: 'note', elements: [{ tag: 'plain_text', content: LARK_AI_OUTAGE_QUIET_NOTE }] },
+        {
+          tag: 'action',
+          actions: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: 'Mở hộp thư' },
+              type: 'primary',
+              url: input.inboxUrl,
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+export interface AiRecoveredCardInput {
+  /** Giờ bắt đầu tạm ngừng / giờ hoạt động lại, đã định dạng (giờ Việt Nam). */
+  since: string;
+  at: string;
+  /** `${APP_URL}/inbox` */
+  inboxUrl: string;
+}
+
+/**
+ * Thẻ Lark "AI hoạt động lại" — một thẻ cho mỗi nhóm đã nhận thẻ "AI tạm ngừng". Header xanh lá, dòng Tạm ngừng từ /
+ * Hoạt động lại lúc, ghi chú thông báo Lark bình thường trở lại, nút "Mở hộp thư".
+ */
+export function buildAiRecoveredLarkCard(input: AiRecoveredCardInput): LarkCardMessage {
+  return {
+    msg_type: 'interactive',
+    card: {
+      config: { wide_screen_mode: true },
+      header: { title: { tag: 'plain_text', content: LARK_AI_RECOVERED_TITLE }, template: 'green' },
+      elements: [
+        {
+          tag: 'div',
+          fields: [mdField('Tạm ngừng từ', input.since, true), mdField('Hoạt động lại lúc', input.at, true)],
+        },
+        {
+          tag: 'note',
+          elements: [
+            {
+              tag: 'plain_text',
+              content:
+                'Hội thoại "Cần người" vì lỗi AI được tự trả lại cho bot. Thông báo Lark hoạt động bình thường trở lại.',
+            },
+          ],
+        },
+        {
+          tag: 'action',
+          actions: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: 'Mở hộp thư' },
+              type: 'default',
+              url: input.inboxUrl,
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
 export interface HandoffActionCardInput {
   /**
    * 'ack' = nút "nhận" (vd. "Nghiệm thu"); 'resolve' = nút "xong" (vd. "Đã chuyển tiền"); 'reject' = nút "Không đạt"

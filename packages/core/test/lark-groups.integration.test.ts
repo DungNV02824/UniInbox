@@ -349,7 +349,7 @@ describe('getLarkTargets', () => {
         fallback: { webhookUrl: LARK_URL },
         logger: silentLogger,
       }),
-    ).toEqual({ sent: 1, targets: 2 });
+    ).toEqual({ sent: 1, targets: 2, suppressed: 0 });
     expect(calls.sort()).toEqual([HOOK_A, HOOK_B]);
   });
 });

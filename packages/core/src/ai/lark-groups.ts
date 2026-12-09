@@ -15,6 +15,7 @@ import type { ZodError } from 'zod';
 import type { CredentialsCipher } from '../channels/service';
 import { InboxNotFoundError, InboxValidationError } from '../inbox/errors';
 import type { PipelineLogger } from '../pipeline/types';
+import { aiOutageTargetKey, claimedAiOutageTargets } from './ai-outage-claims';
 import { notifyLark, type LarkCardMessage, type NotifyLarkOptions } from './lark';
 import { getLarkConfig, type LarkConfig, type LarkFallback } from './settings';
 
@@ -324,13 +325,21 @@ export async function conversationChatbotId(db: Db, conversationId: string): Pro
 export interface NotifyConversationLarkOptions extends NotifyLarkOptions {
   /** env LARK_WEBHOOK_URL/SECRET — chỉ dùng cho nhóm chung khi admin chưa từng lưu cấu hình. */
   fallback?: LarkFallback | null;
-  logger: Pick<PipelineLogger, 'warn'>;
+  logger: Pick<PipelineLogger, 'warn'> & Partial<Pick<PipelineLogger, 'info'>>;
+  /**
+   * Thông báo TỰ ĐỘNG (chuyển người, nhắc lại, từ khóa báo nhân viên… — mọi thẻ đi qua notifyLarkSafe) ⇒ BỎ các nơi
+   * nhận có webhook đang "đã báo AI tạm ngừng" (app_settings `ai_outage_lark:<aiOutageTargetKey(webhook)>`): đoạn chat
+   * đó chỉ nhận đúng một thẻ cho cả đợt AI lỗi, dù nhiều nhóm (hoặc nhóm chung) dùng chung webhook.
+   * Thiếu/false = thẻ do nhân viên bấm (nút trên banner "Cần người" — API) ⇒ luôn gửi.
+   */
+  automatic?: boolean;
 }
 
 /**
  * Gửi thẻ Lark của một hội thoại tới mọi nơi getLarkTargets chọn. `chatbotId` undefined ⇒ đọc từ hội thoại.
+ * `automatic` ⇒ bỏ các nhóm đang trong đợt "AI tạm ngừng" (log info từng nhóm bị bỏ, đếm `suppressed`).
  * Lỗi của từng nhóm chỉ log warn (không chứa webhook/secret) — các nhóm khác vẫn gửi. Lỗi đọc cấu hình ⇒ ném
- * (caller tự bắt). Trả số nơi gửi thành công / tổng số nơi.
+ * (caller tự bắt). Trả số nơi gửi thành công / tổng số nơi (đã trừ nơi bị bỏ) / số nơi bị bỏ.
  */
 export async function notifyConversationLark(
   db: Db,
@@ -338,13 +347,38 @@ export async function notifyConversationLark(
   target: { conversationId: string; chatbotId?: string | null },
   card: LarkCardMessage,
   options: NotifyConversationLarkOptions,
-): Promise<{ sent: number; targets: number }> {
-  const { fallback, logger, ...notifyOptions } = options;
+): Promise<{ sent: number; targets: number; suppressed: number }> {
+  const { fallback, logger, automatic, ...notifyOptions } = options;
   const chatbotId =
     target.chatbotId !== undefined
       ? target.chatbotId
       : await conversationChatbotId(db, target.conversationId);
-  const targets = await getLarkTargets(db, cipher, { chatbotId }, fallback ?? undefined, logger);
+  let targets = await getLarkTargets(db, cipher, { chatbotId }, fallback ?? undefined, logger);
+  let suppressed = 0;
+  if (automatic && targets.length > 0) {
+    // Theo WEBHOOK (không theo id nhóm): nhóm khác / nhóm chung cùng webhook đã nhận thẻ ⇒ đoạn chat đó cũng im lặng.
+    const quiet = await claimedAiOutageTargets(
+      db,
+      targets.map((t) => aiOutageTargetKey(t.webhookUrl)),
+    );
+    if (quiet.size > 0) {
+      targets = targets.filter((t) => {
+        const targetKey = aiOutageTargetKey(t.webhookUrl);
+        if (!quiet.has(targetKey)) return true;
+        suppressed += 1;
+        logger.info?.(
+          {
+            conversationId: target.conversationId,
+            larkGroupId: t.larkGroupId,
+            targetKey,
+            reason: 'ai_outage',
+          },
+          'Bỏ qua thông báo Lark: nhóm đã nhận thẻ "AI tạm ngừng" (chờ AI hoạt động lại)',
+        );
+        return false;
+      });
+    }
+  }
   const results = await Promise.allSettled(targets.map((t) => notifyLark(t, card, notifyOptions)));
   let sent = 0;
   results.forEach((r, i) => {
@@ -358,5 +392,5 @@ export async function notifyConversationLark(
       'Không gửi được thông báo Lark',
     );
   });
-  return { sent, targets: targets.length };
+  return { sent, targets: targets.length, suppressed };
 }

@@ -2,6 +2,7 @@
 // job định kỳ resumeAiOutageHandoffs gọi thử AI rồi trả lại hội thoại cho bot. Postgres thật, LLM/Redis/scheduler giả.
 import {
   aiRuns,
+  appSettings,
   auditLogs,
   chatbots,
   conversations,
@@ -25,8 +26,9 @@ import {
   listAiOutageWaitingModels,
   resumeAiOutageHandoffs,
 } from '../src/ai/auto-resume';
+import { AI_OUTAGE_LARK_KEY_PREFIX } from '../src/ai/ai-outage-claims';
 import { LlmError } from '../src/ai/llm';
-import { LARK_AI_OUTAGE_NOTE } from '../src/ai/lark';
+import { LARK_AI_OUTAGE_NOTE, LARK_AI_OUTAGE_TITLE } from '../src/ai/lark';
 import { rejectHandoffWithAiReply } from '../src/ai/handoff-reject';
 import {
   AI_SKIP_DISABLED,
@@ -131,11 +133,13 @@ beforeEach(async () => {
   kit = createAiKit(ctx);
   // Mỗi test tự tạo ứng viên: đóng handoff còn mở của test trước (job quét toàn bảng).
   await t.db.update(handoffs).set({ resolvedAt: new Date() }).where(isNull(handoffs.resolvedAt));
+  // Trạng thái "đã báo AI tạm ngừng" (Lark) của test trước.
+  await t.db.delete(appSettings).where(sql`starts_with(${appSettings.key}, ${AI_OUTAGE_LARK_KEY_PREFIX})`);
   await putAiSettings(t.db, t.admin.id, { enabled: true });
 });
 
 describe('lượt AI lỗi ⇒ handoff auto_resume', () => {
-  it('Gemini 402 (hết tiền) ⇒ handoff auto_resume = true, tóm tắt giữ "Lỗi gọi AI: …", Lark có ghi chú lỗi AI', async () => {
+  it('Gemini 402 (hết tiền) ⇒ handoff auto_resume = true, tóm tắt giữ "Lỗi gọi AI: …", Lark một thẻ "AI tạm ngừng"', async () => {
     const bot = await createBot({ handoffReminderMin: 10 });
     const conv = await botConversation(bot);
     await addMessage(t.db, conv, { text: 'Shop ơi', sentAt: new Date(Date.now() - 5_000) });
@@ -148,15 +152,23 @@ describe('lượt AI lỗi ⇒ handoff auto_resume', () => {
     expect(h).toMatchObject({ autoResume: true, createdBy: 'ai', resolvedAt: null });
     expect(h!.summary.startsWith('Lỗi gọi AI: Gemini HTTP 402')).toBe(true);
     expect(await convOf(conv.id)).toMatchObject({ status: 'pending_human', aiMode: 'off' });
-    expect(JSON.stringify(kit.lark.calls.at(-1)?.body)).toContain(LARK_AI_OUTAGE_NOTE);
+    // Không thẻ "Cần người" riêng của hội thoại: nhóm nhận MỘT thẻ "AI tạm ngừng" (lý do rút gọn, không tên khách).
+    expect(kit.lark.calls).toHaveLength(1);
+    const outageCard = JSON.stringify(kit.lark.calls[0]!.body);
+    expect(outageCard).toContain(LARK_AI_OUTAGE_TITLE);
+    expect(outageCard).toContain('Hết tiền Gemini (HTTP 402)');
+    expect(outageCard).not.toContain('Anh Tú');
+    expect(outageCard).not.toContain(LARK_AI_OUTAGE_NOTE);
     // Read model: banner biết là lỗi AI.
     expect((await getConversationSummary(t.db, conv.id, ctx)).handoff).toMatchObject({ autoResume: true });
-    // Nhắc lại (chưa ai nhận) vẫn gửi, kèm ghi chú lỗi AI.
+    // Nhắc lại (chưa ai nhận): vẫn nhắc trong app nhưng KHÔNG nhắc Lark (sẽ tự trả lại cho bot).
     kit.lark.calls.length = 0;
+    kit.publisher.events.length = 0;
     expect(
       await processHandoffReminderJob(t.db, kit.deps, { conversationId: conv.id, handoffId: h!.id }),
     ).toBe(true);
-    expect(JSON.stringify(kit.lark.calls[0]?.body)).toContain(LARK_AI_OUTAGE_NOTE);
+    expect(kit.lark.calls).toEqual([]);
+    expect(kit.publisher.events.map((e) => e.event)).toContain('handoff.created');
   });
 
   it('AI trả kết quả không dùng được (tham số sai) ⇒ handoff auto_resume = false; read model không có autoResume', async () => {
@@ -431,13 +443,17 @@ describe('resumeAiOutageHandoffs — job tự trả lại cho bot', () => {
       'autoResume',
     );
     kit.lark.calls.length = 0;
+    // AI đã hoạt động lại (hết trạng thái "đã báo AI tạm ngừng") ⇒ nhắc Lark như handoff thường, không ghi chú lỗi AI.
+    await t.db.delete(appSettings).where(sql`starts_with(${appSettings.key}, ${AI_OUTAGE_LARK_KEY_PREFIX})`);
     expect(
       await processHandoffReminderJob(t.db, kit.deps, {
         conversationId: agentWrote.conv.id,
         handoffId: agentWrote.handoffId,
       }),
     ).toBe(true);
-    expect(JSON.stringify(kit.lark.calls[0]?.body)).not.toContain(LARK_AI_OUTAGE_NOTE);
+    expect(kit.lark.calls).toHaveLength(1);
+    expect(JSON.stringify(kit.lark.calls[0]!.body)).toContain('Nhắc lại');
+    expect(JSON.stringify(kit.lark.calls[0]!.body)).not.toContain(LARK_AI_OUTAGE_NOTE);
 
     const detached = await outageConversation(bot);
     await t.db.update(conversations).set({ chatbotId: null }).where(eq(conversations.id, detached.conv.id));

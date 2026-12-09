@@ -7,6 +7,7 @@ import { InboxNotFoundError } from '../inbox/errors';
 import type { DbLike } from '../inbox/read-model';
 import type { HandoffReminderJobData } from '../jobs';
 import { roomsForConversation } from '../realtime';
+import { notifyAiOutageLarkSafe } from './ai-outage-lark';
 import { aiOutageResumableSql } from './auto-resume-sql';
 import {
   botCanSend,
@@ -162,6 +163,7 @@ async function loadConversationInfo(db: Db, conversationId: string) {
       handoffMessage: chatbots.handoffMessage,
       /** null khi hội thoại không gắn bot (leftJoin). */
       botId: chatbots.id,
+      botModel: chatbots.model,
       botReminderMin: chatbots.handoffReminderMin,
     })
     .from(conversations)
@@ -189,7 +191,9 @@ export function handoffReminderMinutes(
 
 /**
  * Gửi thẻ Lark tới nơi getLarkTargets chọn theo chatbot của hội thoại: bot thuộc nhóm Lark riêng ⇒ chỉ các nhóm đó;
- * không ⇒ nhóm chung (nếu đã cấu hình). Lỗi (kể cả đọc cấu hình, từng nhóm) chỉ log warn — không làm hỏng escalate.
+ * không ⇒ nhóm chung (nếu đã cấu hình). Đây là đường gửi của MỌI thẻ Lark tự động (chuyển người, báo thêm, nhắc lại,
+ * từ khóa báo nhân viên) ⇒ `automatic`: nhóm đang trong đợt "AI tạm ngừng" (đã nhận thẻ ai-outage-lark) bị bỏ qua.
+ * Lỗi (kể cả đọc cấu hình, từng nhóm) chỉ log warn — không làm hỏng escalate.
  */
 export async function notifyLarkSafe(
   db: Db,
@@ -205,7 +209,10 @@ export async function notifyLarkSafe(
     reminder?: boolean;
     /** Thẻ "chỉ báo nhân viên — bot vẫn trả lời" (notifyKeywords). */
     botContinues?: boolean;
-    /** Handoff vì lỗi phía AI (auto_resume) ⇒ thẻ ghi "sẽ tự trả lại cho bot khi AI hoạt động lại". */
+    /**
+     * Handoff vì lỗi phía AI nhưng gọi thử AI vẫn được (lỗi lẻ của một lượt — confirmAiOutage false) ⇒ thẻ ghi "sẽ tự
+     * trả lại cho bot khi AI hoạt động lại".
+     */
     aiOutage?: boolean;
   },
 ): Promise<void> {
@@ -233,6 +240,7 @@ export async function notifyLarkSafe(
         now: deps.ctx.now,
         fallback: deps.larkFallback ?? null,
         logger: deps.logger,
+        automatic: true,
       },
     );
   } catch (error) {
@@ -268,7 +276,9 @@ export function aiHandoffKeepsBot(input: {
  * sender 'system' text "AI đã chuyển cho người thật: <HANDOFF_REASON_LABELS[code]>" (status 'sent').
  * Sau commit: phát message.created (tin system) + conversation.updated + handoff.created
  * { conversationId, reasonCode, summary, contactName, channelName } tới roomsForConversation;
- * Lark (getLarkConfig có webhookUrl) ⇒ notifyLark(buildHandoffLarkCard(...)) — lỗi Lark chỉ log warn;
+ * Lark: notifyLarkSafe(buildHandoffLarkCard(...)) — nhóm đang "AI tạm ngừng" bị bỏ qua; lượt lỗi phía AI (autoResume)
+ * ⇒ KHÔNG thẻ riêng mà notifyAiOutageLarkSafe (mỗi nơi nhận Lark một thẻ "AI tạm ngừng" cho cả đợt; lỗi chập chờn mà
+ * gọi thử AI vẫn được ⇒ không im lặng ai, gửi thẻ thường ghi "sẽ tự trả lại cho bot"); lỗi Lark chỉ log warn;
  * scheduler.scheduleHandoffReminder({ conversationId, handoffId }, N phút) với N = handoffReminderMinutes: bot của
  * hội thoại (chatbots.handoff_reminder_min) hoặc env khi không có bot; N = 0 ⇒ không lên lịch nhắc.
  * Đã pending_human với handoff mở ⇒ created false, KHÔNG tạo handoff trùng:
@@ -521,7 +531,18 @@ export async function escalateConversation(
     conversationId,
   );
   const summary = await emitConversationUpdated(db, deps, conversationId);
+  // Lỗi phía AI ⇒ KHÔNG gửi thẻ "Cần người" cho từng hội thoại: mỗi nhóm Lark nhận đúng MỘT thẻ "AI tạm ngừng" cho cả
+  // đợt (ai-outage-lark), rồi im lặng tới khi AI hoạt động lại.
+  const outageLark = () =>
+    notifyAiOutageLarkSafe(db, deps, {
+      conversationId,
+      chatbotId: info.botId,
+      summary: input.summary,
+      model: info.botModel?.trim() || deps.config.defaultModel,
+    });
   if (tx.kind === 'repeat' && tx.quiet) {
+    // Lượt im lặng ⇒ lỗi lẻ (không xác nhận) cũng không báo thẻ thường.
+    if (autoResume) await outageLark();
     deps.logger.info(
       { conversationId, reasonCode: input.reasonCode, capped: tx.capped },
       'Báo thêm cùng lý do gần đây ⇒ không báo nhân viên lại',
@@ -560,15 +581,20 @@ export async function escalateConversation(
       : 'Đã chuyển hội thoại cho người thật',
   );
 
-  await notifyLarkSafe(db, deps, {
-    conversationId,
-    chatbotId: info.botId,
-    contactName: info.contactName,
-    channelName: info.channelName,
-    reasonCode: input.reasonCode,
-    summary: input.summary,
-    ...(tx.autoResume ? { aiOutage: true } : {}),
-  });
+  // Lỗi AI lẻ (gọi thử AI vẫn được — vd. một lượt nhiều ảnh hết giờ) ⇒ không im lặng nhóm nào: báo hội thoại này bằng
+  // thẻ "Cần người" thường (ghi rõ sẽ tự trả lại cho bot); nơi đang "AI tạm ngừng" vẫn bị bỏ (automatic).
+  const outageConfirmed = autoResume ? (await outageLark()).confirmed : false;
+  if (!outageConfirmed) {
+    await notifyLarkSafe(db, deps, {
+      conversationId,
+      chatbotId: info.botId,
+      contactName: info.contactName,
+      channelName: info.channelName,
+      reasonCode: input.reasonCode,
+      summary: input.summary,
+      ...(autoResume ? { aiOutage: true } : {}),
+    });
+  }
   // Handoff đã mở từ trước (nhắc lại đã lên lịch theo handoff đó) ⇒ không lên lịch nhắc mới.
   if (repeat) {
     return {
@@ -604,8 +630,9 @@ export async function escalateConversation(
 }
 
 /**
- * Job "handoff-reminder": handoff còn mở (resolved_at null) và chưa ack ⇒ notifyLark thẻ reminder +
- * phát handoff.created { ..., reminder: true }. Ngược lại không làm gì. Trả true nếu đã nhắc.
+ * Job "handoff-reminder": handoff còn mở (resolved_at null) và chưa ack ⇒ notifyLarkSafe thẻ reminder (nhóm đang
+ * "AI tạm ngừng" bị bỏ qua; handoff lỗi AI còn tự trả lại được ⇒ không nhắc Lark) + phát handoff.created
+ * { ..., reminder: true }. Ngược lại không làm gì. Trả true nếu đã nhắc.
  * Kiểm lại cài đặt LÚC CHẠY: bot hiện tại của hội thoại tắt nhắc lại (handoff_reminder_min = 0) — hoặc không có bot
  * và env = 0 — ⇒ không nhắc (job đã xếp từ trước khi đổi cài đặt).
  */
@@ -645,17 +672,24 @@ export async function processHandoffReminderJob(
   );
   if (reminderMin <= 0) return false;
 
-  await notifyLarkSafe(db, deps, {
-    conversationId: data.conversationId,
-    chatbotId: row.botId,
-    contactName: row.contactName,
-    channelName: row.channelName,
-    reasonCode: row.reasonCode,
-    summary: row.summary,
-    reminder: true,
-    // Lỗi phía AI: vẫn nhắc (nhân viên cần biết AI đang hỏng) nhưng ghi rõ sẽ tự trả lại cho bot.
-    ...(row.autoResume === true ? { aiOutage: true } : {}),
-  });
+  if (row.autoResume === true) {
+    // Lỗi phía AI mà worker vẫn sẽ tự trả lại cho bot ⇒ không nhắc qua Lark: nhóm đã nhận (hoặc sẽ nhận) MỘT thẻ
+    // "AI tạm ngừng" cho cả đợt (ai-outage-lark) — không thẻ riêng cho từng hội thoại. Nhắc trong app vẫn phát.
+    deps.logger.info(
+      { conversationId: data.conversationId, handoffId: data.handoffId, reason: 'ai_outage' },
+      'Bỏ qua nhắc Lark: chuyển người vì lỗi AI (sẽ tự trả lại cho bot)',
+    );
+  } else {
+    await notifyLarkSafe(db, deps, {
+      conversationId: data.conversationId,
+      chatbotId: row.botId,
+      contactName: row.contactName,
+      channelName: row.channelName,
+      reasonCode: row.reasonCode,
+      summary: row.summary,
+      reminder: true,
+    });
+  }
   deps.publisher.emit(roomsForConversation(row), 'handoff.created', {
     conversationId: data.conversationId,
     reasonCode: row.reasonCode,

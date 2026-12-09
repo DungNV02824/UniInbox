@@ -148,6 +148,20 @@ export function isLlmOutageErrorText(text: string | null | undefined): boolean {
   );
 }
 
+/**
+ * Lỗi "AI ngừng hoạt động" (isLlmOutageErrorText) mà CHẮC CHẮN mọi lời gọi đều hỏng — lỗi TÀI KHOẢN AI: HTTP 402 (hết
+ * tiền nạp trước), 401, 403 / 400 về thanh toán / hạn mức / khóa API. Lỗi chập chờn (hết thời gian chờ, mạng, 408, 429,
+ * 5xx) ⇒ false: có thể chỉ riêng một lượt hỏng (vd. lượt nhiều ảnh hết giờ mọi lần thử) ⇒ bên gọi phải gọi thử AI để
+ * xác nhận trước khi coi là cả hệ thống ngừng (ai-outage-lark).
+ */
+export function isAccountLlmOutageErrorText(text: string | null | undefined): boolean {
+  if (!text || !isLlmOutageErrorText(text)) return false;
+  const http = /^Gemini HTTP (\d{3}):/.exec(text.slice(LLM_CALL_ERROR_PREFIX.length));
+  if (!http) return false;
+  const status = Number(http[1]);
+  return status === 402 || status === 401 || status === 403 || status === 400;
+}
+
 export interface GeminiClientOptions {
   /** Ghi đè endpoint (test/proxy). */
   baseUrl?: string;

@@ -18,14 +18,24 @@ import { resolveOpenHandoffs } from '../inbox/commands';
 import type { DbLike } from '../inbox/read-model';
 import type { InboxContext } from '../inbox/types';
 import { notAutomatedEcho } from '../pipeline/automation-echo';
+import { listRecoverableAiOutageModels } from './ai-outage-claims';
+import { recoverAiOutageLark } from './ai-outage-lark';
 import { aiOutageResumableSql } from './auto-resume-sql';
 import { botCanSend, emitConversationUpdated, emitMessagesCreated, errorText } from './delivery';
-import { isLlmOutageErrorText, type LlmClient } from './llm';
+import { isLlmOutageErrorText, LLM_CALL_ERROR_PREFIX } from './llm';
+import { AI_MANUAL_PROBE_ATTEMPTS, probeLlm } from './llm-probe';
 import { type AiRuntimeDeps } from './runtime';
 import { returnConversationToBot } from './service';
 import { getAiSettings } from './settings';
-import { CHATBOT_TOOLS } from './tools';
 import { autoResumedHandoffSql, loadPendingMessages } from './turn-input';
+
+// Lời gọi thử AI nằm ở llm-probe (dùng chung với ai-outage-lark); giữ export cũ cho API.
+export {
+  AI_AUTO_RESUME_PROBE_TIMEOUT_MS,
+  AI_MANUAL_PROBE_ATTEMPTS,
+  AI_MANUAL_PROBE_GAP_MS,
+  probeLlm,
+} from './llm-probe';
 
 export { AI_AUTO_RESUME_MAX_AGE_DAYS } from './auto-resume-sql';
 
@@ -38,8 +48,6 @@ export const AI_AUTO_RESUME_BATCH = 50;
  * giữ khe của hàng đợi ai-reply): bot không dồn cả loạt lời gọi AI cùng lúc ngay sau khi AI hồi phục.
  */
 export const AI_AUTO_RESUME_SPACING_MS = 2_000;
-/** Thời gian chờ của lời gọi thử AI. */
-export const AI_AUTO_RESUME_PROBE_TIMEOUT_MS = 15_000;
 /** Khóa Redis chống chạy chồng (nhiều worker / lượt trước chưa xong). */
 export const AI_AUTO_RESUME_LOCK_KEY = 'ai-auto-resume:lock';
 export const AI_AUTO_RESUME_LOCK_TTL_MS = 10 * 60_000;
@@ -73,10 +81,6 @@ const OUTAGE_RUN_BEFORE_HANDOFF_MIN = 10;
 
 /** Tin system (chỉ nhân viên thấy) khi hệ thống tự trả lại hội thoại cho bot. */
 export const AI_AUTO_RESUME_SYSTEM_TEXT = 'AI đã hoạt động lại — tự trả lại hội thoại cho bot';
-
-/** Lời gọi thử: prompt tí hon + chỉ tool `no_reply` (rẻ nhất có thể, vẫn đi đúng đường gọi thật của bot). */
-const PROBE_SYSTEM_INSTRUCTION = 'Kiểm tra kết nối. Gọi no_reply với reason "ok".';
-const PROBE_TOOLS = CHATBOT_TOOLS.filter((t) => t.name === 'no_reply');
 
 export interface AiOutageResumeCandidate {
   handoffId: string;
@@ -215,53 +219,6 @@ export async function countAiOutageWaitingByModel(
     byModel.set(m, (byModel.get(m) ?? 0) + Number(r.n));
   }
   return [...byModel].map(([model, conversations]) => ({ model, conversations }));
-}
-
-/** Nút "Bật lại AI": số lần gọi thử mỗi model (Gemini quá tải trả 503 lúc có lúc không) và khoảng nghỉ giữa hai lần. */
-export const AI_MANUAL_PROBE_ATTEMPTS = 3;
-export const AI_MANUAL_PROBE_GAP_MS = 1_500;
-
-/**
- * Gọi thử AI (prompt tí hon, tool no_reply, timeout ngắn). `attempts` > 1 ⇒ hỏng thì thử lại sau `gapMs` (nút bấm tay —
- * lỗi 503 quá tải thường chập chờn); job định kỳ chỉ thử một lần. Không ném lỗi: model trả gì cũng coi là AI hoạt động
- * (kể cả không gọi tool) — chỉ lỗi gọi (LlmError…) mới là hỏng; trả lỗi của lần cuối.
- */
-export async function probeLlm(
-  llm: LlmClient,
-  model: string,
-  timeoutMs: number = AI_AUTO_RESUME_PROBE_TIMEOUT_MS,
-  attempts = 1,
-  gapMs = AI_MANUAL_PROBE_GAP_MS,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  let error = 'lỗi không rõ';
-  for (let i = 0; i < Math.max(1, attempts); i++) {
-    if (i > 0 && gapMs > 0) await new Promise((r) => setTimeout(r, gapMs));
-    const out = await probeLlmOnce(llm, model, timeoutMs);
-    if (out.ok) return out;
-    error = out.error;
-  }
-  return { ok: false, error };
-}
-
-async function probeLlmOnce(
-  llm: LlmClient,
-  model: string,
-  timeoutMs: number,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  try {
-    await llm.generate({
-      model,
-      systemInstruction: PROBE_SYSTEM_INSTRUCTION,
-      contents: [{ role: 'user', parts: [{ text: 'ping' }] }],
-      tools: PROBE_TOOLS,
-      temperature: 0,
-      timeoutMs,
-      thinking: 'minimal',
-    });
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: errorText(error) };
-  }
 }
 
 /**
@@ -596,6 +553,8 @@ export interface AiOutageResumeResult {
   missed?: number;
   missedKicked?: number;
   missedDropped?: number;
+  /** Số nhóm Lark hết trạng thái "AI tạm ngừng" (đã gửi thẻ "AI hoạt động lại") trong lượt này — chỉ có khi > 0. */
+  larkRecovered?: number;
 }
 
 type ProbeResult = Awaited<ReturnType<typeof probeLlm>>;
@@ -758,6 +717,8 @@ async function runResume(
 
   if (manual) await kickMissedReplies(db, deps, options, result, probe, modelOf, offsetMs);
 
+  await recoverOutageLark(db, deps, manual, now, result, probe, probes);
+
   if (result.probeFailed.length > 0) {
     deps.logger.warn(
       {
@@ -768,6 +729,39 @@ async function runResume(
       },
       'AI vẫn lỗi — chưa tự trả lại hội thoại cho bot (thử lại lượt sau)',
     );
+  }
+}
+
+/**
+ * Thẻ Lark "AI tạm ngừng" (ai-outage-lark): còn nhóm đã báo ⇒ gọi thử các model đã lỗi của các nhóm đó (dùng chung
+ * kết quả gọi thử của lượt — không có hội thoại chờ trả lại vẫn gọi thử, vì nhóm phải được báo khi AI chạy lại) ⇒
+ * recoverAiOutageLark với các model "hết lỗi AI": gọi thử được, hoặc hỏng vì lỗi KHÔNG phải AI ngừng hoạt động (404 sai
+ * tên model sau khi admin đổi model… — isLlmOutageErrorText false; chờ model đó thì nhóm im lặng mãi). Nhóm mà mọi
+ * model lỗi đã hết lỗi nhận MỘT thẻ "AI hoạt động lại". Không bấm tay ⇒ chỉ xét nhóm đã báo từ AI_OUTAGE_LARK_MIN_MS
+ * trở lên (chống thẻ dồn khi AI chập chờn). Lỗi chỉ log.
+ */
+async function recoverOutageLark(
+  db: Db,
+  deps: AiRuntimeDeps,
+  manual: boolean,
+  now: Date,
+  result: AiOutageResumeResult,
+  probe: (model: string) => Promise<boolean>,
+  probes: ReadonlyMap<string, ProbeResult>,
+): Promise<void> {
+  try {
+    const models = await listRecoverableAiOutageModels(db, now, manual);
+    if (models.length === 0) return;
+    for (const model of models) await probe(model);
+    const okModels = models.filter((model) => {
+      const out = probes.get(model);
+      if (!out) return false;
+      return out.ok || !isLlmOutageErrorText(`${LLM_CALL_ERROR_PREFIX}${out.error}`);
+    });
+    const out = await recoverAiOutageLark(db, deps, { okModels, manual });
+    if (out.cleared > 0) result.larkRecovered = out.cleared;
+  } catch (error) {
+    deps.logger.warn({ err: errorText(error) }, 'Không xử lý được thẻ Lark "AI hoạt động lại"');
   }
 }
 

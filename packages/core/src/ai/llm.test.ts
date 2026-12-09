@@ -6,6 +6,7 @@ import {
   createGeminiClient,
   geminiThinkingConfig,
   hedgeAfterMsFromEnv,
+  isAccountLlmOutageErrorText,
   isLlmOutageError,
   isLlmOutageErrorText,
   listGeminiModels,
@@ -491,5 +492,23 @@ describe('isLlmOutageError — lỗi gọi AI có phải "AI ngừng hoạt đ�
     expect(isLlmOutageErrorText('AI gọi reply với tham số không hợp lệ')).toBe(false);
     expect(isLlmOutageErrorText('Lỗi chatbot: boom')).toBe(false);
     expect(isLlmOutageErrorText(null)).toBe(false);
+  });
+
+  it('isAccountLlmOutageErrorText: chỉ lỗi tài khoản (chắc chắn mọi lời gọi hỏng); lỗi chập chờn ⇒ false (phải gọi thử)', () => {
+    const t = (rest: string) => `${LLM_CALL_ERROR_PREFIX}${rest}`;
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 402: Your prepayment credits are depleted'))).toBe(
+      true,
+    );
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 401: Unauthenticated'))).toBe(true);
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 403: Billing account disabled'))).toBe(true);
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 400: API key not valid'))).toBe(true);
+    expect(isAccountLlmOutageErrorText(t('Hết thời gian chờ AI (30s)'))).toBe(false);
+    expect(isAccountLlmOutageErrorText(t('Lỗi gọi Gemini: fetch failed'))).toBe(false);
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 429: Resource exhausted'))).toBe(false);
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 503: overloaded'))).toBe(false);
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 403: Request blocked'))).toBe(false);
+    expect(isAccountLlmOutageErrorText(t('Gemini HTTP 400: Invalid argument'))).toBe(false);
+    expect(isAccountLlmOutageErrorText('Gemini HTTP 402: thiếu tiền tố')).toBe(false);
+    expect(isAccountLlmOutageErrorText(null)).toBe(false);
   });
 });

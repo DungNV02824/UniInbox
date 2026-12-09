@@ -3,10 +3,16 @@ import { describe, expect, it } from 'vitest';
 import { LarkNotifyError } from './errors';
 import { formatVnDateTime } from './handoff-action';
 import {
+  buildAiOutageLarkCard,
+  buildAiRecoveredLarkCard,
   buildHandoffActionLarkCard,
   buildHandoffLarkCard,
+  describeAiOutageReason,
   escapeLarkMd,
   LARK_AI_OUTAGE_NOTE,
+  LARK_AI_OUTAGE_QUIET_NOTE,
+  LARK_AI_OUTAGE_TITLE,
+  LARK_AI_RECOVERED_TITLE,
   notifyLark,
   signLarkWebhook,
   type HandoffActionCardInput,
@@ -186,6 +192,91 @@ describe('buildHandoffActionLarkCard', () => {
     const ack = buildHandoffActionLarkCard({ ...actionInput, rejectReason: 'x' })
       .card as unknown as ActionCard;
     expect(ack.elements[0].fields).toHaveLength(6);
+  });
+});
+
+describe('describeAiOutageReason', () => {
+  it('402 / hết tiền nạp trước ⇒ câu ngắn "Hết tiền Gemini"', () => {
+    expect(
+      describeAiOutageReason(
+        'Lỗi gọi AI: Gemini HTTP 402: Your prepayment credits are depleted. Please go to AI Studio to manage your billing.',
+      ),
+    ).toBe('Hết tiền Gemini (HTTP 402) — cần nạp tiền tại AI Studio');
+    expect(describeAiOutageReason('Lỗi gọi AI: Gemini HTTP 403: prepayment credits depleted')).toBe(
+      'Hết tiền Gemini (HTTP 402) — cần nạp tiền tại AI Studio',
+    );
+  });
+
+  it('429 / 5xx / hết thời gian chờ / lỗi mạng ⇒ câu ngắn', () => {
+    expect(describeAiOutageReason('Lỗi gọi AI: Gemini HTTP 429: Resource has been exhausted')).toBe(
+      'Gemini quá tải hoặc vượt hạn mức (HTTP 429)',
+    );
+    expect(describeAiOutageReason('Lỗi gọi AI: Gemini HTTP 503: The model is overloaded')).toBe(
+      'Máy chủ Gemini đang lỗi (HTTP 503)',
+    );
+    expect(describeAiOutageReason('Lỗi gọi AI: Hết thời gian chờ AI (30s)')).toBe(
+      'Gemini phản hồi quá chậm (hết thời gian chờ)',
+    );
+    expect(describeAiOutageReason('Lỗi gọi AI: Lỗi gọi Gemini: fetch failed')).toBe(
+      'Không kết nối được tới Gemini (lỗi mạng)',
+    );
+  });
+
+  it('lỗi khác ⇒ lỗi gốc bỏ tiền tố, gộp khoảng trắng, cắt 200 ký tự; rỗng ⇒ "Lỗi gọi AI"', () => {
+    expect(describeAiOutageReason('Lỗi gọi AI: Gemini HTTP 401:  API key   invalid')).toBe(
+      'Gemini HTTP 401: API key invalid',
+    );
+    const long = describeAiOutageReason(`Lỗi gọi AI: ${'x'.repeat(500)}`);
+    expect(long).toHaveLength(200);
+    expect(long.endsWith('…')).toBe(true);
+    expect(describeAiOutageReason('Lỗi gọi AI: ')).toBe('Lỗi gọi AI');
+  });
+});
+
+describe('buildAiOutageLarkCard / buildAiRecoveredLarkCard', () => {
+  type Card = {
+    header: { title: { content: string }; template: string };
+    elements: { tag: string; actions?: { url: string; text: { content: string } }[] }[];
+  };
+
+  it('"AI tạm ngừng": tiêu đề, lý do (đã escape), giờ bắt đầu, ghi chú không báo thêm, nút mở hộp thư', () => {
+    const msg = buildAiOutageLarkCard({
+      reason: 'Lỗi *lạ* <x>',
+      since: '14:36 10/11/2026',
+      inboxUrl: 'https://inbox.dezon.vn/inbox',
+    });
+    expect(msg.msg_type).toBe('interactive');
+    const card = msg.card as unknown as Card;
+    expect(card.header.title.content).toBe(LARK_AI_OUTAGE_TITLE);
+    expect(card.header.template).toBe('carmine');
+    const json = JSON.stringify(msg);
+    expect(json).toContain('**Lý do:**\\nLỗi &#42;lạ&#42; &lt;x&gt;');
+    expect(json).toContain('**Bắt đầu lúc:**\\n14:36 10/11/2026');
+    expect(json).toContain('Cần người');
+    expect(json).toContain('tự trả lại cho bot');
+    expect(json).toContain(LARK_AI_OUTAGE_QUIET_NOTE);
+    expect(json).toContain('Sẽ không báo thêm cho tới khi AI hoạt động lại');
+    const action = card.elements.find((e) => e.tag === 'action')!;
+    expect(action.actions![0]).toMatchObject({
+      url: 'https://inbox.dezon.vn/inbox',
+      text: { content: 'Mở hộp thư' },
+    });
+    expect(json).not.toContain('Mở hội thoại');
+  });
+
+  it('"AI hoạt động lại": tiêu đề xanh, khoảng thời gian, nút mở hộp thư', () => {
+    const msg = buildAiRecoveredLarkCard({
+      since: '14:36 10/11/2026',
+      at: '15:10 10/11/2026',
+      inboxUrl: 'https://inbox.dezon.vn/inbox',
+    });
+    const card = msg.card as unknown as Card;
+    expect(card.header.title.content).toBe(LARK_AI_RECOVERED_TITLE);
+    expect(card.header.template).toBe('green');
+    const json = JSON.stringify(msg);
+    expect(json).toContain('**Tạm ngừng từ:**\\n14:36 10/11/2026');
+    expect(json).toContain('**Hoạt động lại lúc:**\\n15:10 10/11/2026');
+    expect(json).toContain('https://inbox.dezon.vn/inbox');
   });
 });
 
