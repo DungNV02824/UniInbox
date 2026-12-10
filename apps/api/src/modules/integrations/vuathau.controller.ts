@@ -4,11 +4,13 @@
 import { timingSafeEqual } from 'node:crypto';
 import {
   exportContacts,
+  exportPaymentMessages,
   exportPhotoMessages,
   exportProjectLogs,
   isProjectLogMedia,
   type MediaStorage,
   type VuaThauContact,
+  type VuaThauPaymentMessage,
   type VuaThauPhotoMessage,
   type VuaThauProjectLog,
 } from '@dezon/core';
@@ -92,6 +94,33 @@ export class VuaThauController {
       if (Number.isNaN(at.getTime())) throw new BadRequestException('after_at không hợp lệ');
     }
     const items = await exportPhotoMessages(this.db, {
+      since: from,
+      afterAt: at,
+      afterId: afterId ?? '',
+      limit: Number(limit ?? 200) || 200,
+    });
+    return { items };
+  }
+
+  /** Chỉ đọc: tin có thể báo đã trả tiền CTV từ `since` (ISO, bắt buộc), sau mốc (after_at, after_id); limit 1..500. */
+  @Public()
+  @Get('payment-messages')
+  async paymentMessages(
+    @Headers('authorization') authorization: string | undefined,
+    @Query('since') since?: string,
+    @Query('after_at') afterAt?: string,
+    @Query('after_id') afterId?: string,
+    @Query('limit') limit?: string,
+  ): Promise<{ items: VuaThauPaymentMessage[] }> {
+    this.check(authorization);
+    const from = new Date(since ?? '');
+    if (Number.isNaN(from.getTime())) throw new BadRequestException('since không hợp lệ');
+    let at: Date | null = null;
+    if (afterAt) {
+      at = new Date(afterAt);
+      if (Number.isNaN(at.getTime())) throw new BadRequestException('after_at không hợp lệ');
+    }
+    const items = await exportPaymentMessages(this.db, {
       since: from,
       afterAt: at,
       afterId: afterId ?? '',

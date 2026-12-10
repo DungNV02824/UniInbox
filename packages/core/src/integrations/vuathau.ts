@@ -247,6 +247,77 @@ export async function exportPhotoMessages(
     }));
 }
 
+/** Một tin có thể báo đã trả tiền CTV (chữ về trả tiền, hoặc ảnh nhân viên gửi — có thể là biên lai). */
+export interface VuaThauPaymentMessage {
+  id: string;
+  conversation_id: string;
+  sent_at: string;
+  /** 'agent' | 'customer' */
+  sender: string;
+  /** Tối đa 2000 ký tự. */
+  text: string;
+  contact: { id: string; name: string; phone: string };
+  /** Chỉ ảnh của tin nhân viên. */
+  images: Array<{ key: string; mime: string }>;
+}
+
+// Chữ hay gặp khi nói về trả tiền (có dấu / không dấu / viết tắt). Rộng tay: Vua Thầu phân loại tiếp.
+const PAYMENT_TEXT =
+  '(thanh ?to[aá]n|thanh ?toán|chuy[eể]n ?kho[aả]n|chuy[eể]n ?ti[eề]n|nh[aậ]n (được |duoc |dc |đc )?(ti[eề]n|l[uư][oơ]ng|ck)|bi[eê]n ?lai|[dđ][aã] (tr[aả]|ck|bank|chuy[eể]n|nh[aậ]n)|(^|[^[:alnum:]])(ck|bill|banking)([^[:alnum:]]|$))';
+// lower() của Postgres không đổi được chữ hoa có dấu khi locale là C: tự đổi các chữ dùng trong PAYMENT_TEXT.
+const UPPER_VN = 'ÀÁẢÃẠẬÊỂỀƯĐƠỢ';
+const LOWER_VN = 'àáảãạậêểềưđơợ';
+
+/**
+ * Chỉ đọc: tin trên fanpage CTV gửi từ `since` có chữ về trả tiền (nhân viên hoặc CTV viết), và ảnh nhân viên gửi
+ * (có thể là biên lai). Bỏ tin chatbot. Tăng dần theo (sent_at làm tròn mili giây, id), sau mốc, tối đa `limit` (1..500).
+ */
+export async function exportPaymentMessages(
+  db: DbLike,
+  input: { since: Date; afterAt?: Date | null; afterId?: string | null; limit: number },
+): Promise<VuaThauPaymentMessage[]> {
+  const limit = Math.min(Math.max(1, Math.trunc(input.limit) || 1), 500);
+  const afterAt = input.afterAt ?? new Date(0);
+  const afterId = input.afterId ?? '';
+  const rows = await db.execute<{
+    id: string;
+    conversation_id: string;
+    sent_at: Date;
+    sender: string;
+    text: string | null;
+    contact_id: string;
+    name: string | null;
+    phone: string | null;
+    images: Array<{ key: string; mime: string }> | null;
+  }>(sql`
+    select m.id::text as id, cv.id::text as conversation_id, date_trunc('milliseconds', m.sent_at) as sent_at,
+      m.sender_type::text as sender, m.text, ct.id::text as contact_id, ct.display_name as name, ct.phone,
+      case when m.sender_type = 'agent' then
+        (select jsonb_agg(jsonb_build_object('key', a->>'storage_key', 'mime', coalesce(a->>'mime', 'image/jpeg')))
+          from jsonb_array_elements(m.attachments) a
+          where a->>'type' = 'image' and coalesce(a->>'storage_key', '') <> '') end as images
+    from messages m
+    join conversations cv on cv.id = m.conversation_id
+    join contacts ct on ct.id = cv.contact_id
+    where cv.channel_account_id in ${CTV_CHANNELS}
+      and m.sender_type in ('agent', 'customer')
+      and m.sent_at >= ${input.since}
+      and (lower(translate(normalize(coalesce(m.text, ''), NFC), ${UPPER_VN}, ${LOWER_VN})) ~ ${PAYMENT_TEXT}
+        or (m.sender_type = 'agent' and m.attachments @> '[{"type":"image"}]'::jsonb))
+      and (date_trunc('milliseconds', m.sent_at), m.id::text) > (${afterAt}, ${afterId})
+    order by date_trunc('milliseconds', m.sent_at), m.id::text
+    limit ${limit}`);
+  return rows.rows.map((r) => ({
+    id: r.id,
+    conversation_id: r.conversation_id,
+    sent_at: iso(r.sent_at),
+    sender: r.sender,
+    text: (r.text ?? '').slice(0, 2000),
+    contact: { id: r.contact_id, name: r.name ?? '', phone: r.phone ?? '' },
+    images: r.images ?? [],
+  }));
+}
+
 /**
  * File `key` có phải ảnh / video khách gửi trên fanpage CTV không (gồm mọi file của nhật ký công trình) — API tải
  * file cho Vua Thầu chỉ mở được các file này (không đọc được file của fanpage khác trong kho).
