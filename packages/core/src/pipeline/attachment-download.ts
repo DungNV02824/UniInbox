@@ -1,15 +1,63 @@
 // Tải một tệp đính kèm tin đến từ URL của nền tảng về S3 — dùng chung cho luồng nhận (inbound.ts) và luồng tự
 // tải lại tệp hỏng (attachment-retry.ts) để mime/kích thước/khóa lưu xử lý giống hệt nhau.
+import type { Db } from '@dezon/db';
 import type { InboundAttachment, MessageAttachment } from '@dezon/shared';
 import { DownloadError } from '../media/download';
 import { DEFAULT_MIME } from '../media/mime';
 import { downloadToBuffer, storeMedia } from '../media/storage';
 import type { MediaStorage, StoredMedia } from '../media/types';
+import { reportStorageFailure, reportStorageOk } from '../system-errors/adapters';
+import type { StorageErrorSource, SystemErrorDeps } from '../system-errors/types';
 import type { PipelineDeps } from './types';
 
-/** Lỗi khi GHI vào kho (S3) — không phải lỗi của link nền tảng. */
+/**
+ * Lỗi khi GHI vào kho (S3) — không phải lỗi của link nền tảng. `cause` = lỗi gốc của kho (S3ServiceException,
+ * ENOSPC…); quá hạn ghi ⇒ cause là lỗi ETIMEDOUT (kho nhận kết nối mà không trả lời) để phân loại như lỗi mạng tới kho.
+ */
 export class AttachmentStoreError extends Error {
   override readonly name = 'AttachmentStoreError';
+}
+
+/**
+ * Báo lỗi KHO TỆP tới nhóm Lark nhận lỗi (system-errors, app_settings 'lark_errors'). Thiếu ⇒ chỉ log như cũ.
+ * Worker cài cùng đối tượng deps của pipeline (nên luồng đồng bộ lịch sử dùng chung deps cũng báo được).
+ */
+export interface StorageHealthDeps {
+  systemErrors?: SystemErrorDeps;
+}
+
+/** Lỗi gốc dùng để phân loại lỗi kho (isStorageBackendError): lỗi S3 nằm trong cause của AttachmentStoreError. */
+export function storageFailureCause(error: AttachmentStoreError): unknown {
+  return error.cause ?? error;
+}
+
+/**
+ * Ghi tệp vào kho thất bại: chỉ AttachmentStoreError (lỗi GHI) mới xét — lỗi tải từ nền tảng (DownloadError), lỗi xử
+ * lý tệp bỏ qua. reportStorageFailure tự lọc tiếp (4xx/kiểm tra dữ liệu ⇒ không báo) và gom một thẻ mỗi đợt.
+ * Trả true nếu là lỗi kho thật (đã báo). Không ném.
+ */
+export async function reportAttachmentStoreFailure(
+  db: Db,
+  deps: StorageHealthDeps,
+  error: unknown,
+  source: StorageErrorSource,
+): Promise<boolean> {
+  if (!deps.systemErrors || !(error instanceof AttachmentStoreError)) return false;
+  try {
+    return await reportStorageFailure(db, deps.systemErrors, { error: storageFailureCause(error), source });
+  } catch {
+    return false; // notifier không ném — phòng hờ: không bao giờ làm hỏng luồng nhận tin / tải lại
+  }
+}
+
+/** Ghi tệp vào kho thành công ⇒ kết thúc đợt lỗi kho nếu có (rẻ: notifier chỉ đụng DB khi biết đợt đang diễn ra). */
+export async function reportAttachmentStored(db: Db, deps: StorageHealthDeps): Promise<void> {
+  if (!deps.systemErrors) return;
+  try {
+    await reportStorageOk(db, deps.systemErrors);
+  } catch {
+    // notifier không ném — phòng hờ
+  }
 }
 
 /**
@@ -55,7 +103,10 @@ function guardPuts(storage: MediaStorage, timeoutMs: number): MediaStorage {
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
         controller.abort();
-        reject(new AttachmentStoreError(`Lưu tệp vào kho quá thời gian (${Math.round(timeoutMs / 1000)}s)`));
+        const message = `Lưu tệp vào kho quá thời gian (${Math.round(timeoutMs / 1000)}s)`;
+        // Kho treo (SeaweedFS chờ cấp volume, ổ đầy…) cũng là lỗi kho ⇒ cause ETIMEDOUT để isStorageBackendError nhận.
+        const cause = Object.assign(new Error(message), { name: 'TimeoutError', code: 'ETIMEDOUT' });
+        reject(new AttachmentStoreError(message, { cause }));
       }, timeoutMs);
       timer.unref();
     });

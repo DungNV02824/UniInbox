@@ -13,6 +13,7 @@ import { InboxInfraModule } from './infra/inbox/inbox-infra.module';
 import { QueueModule } from './infra/queue/queue.module';
 import { RedisModule } from './infra/redis/redis.module';
 import { StorageModule } from './infra/storage/storage.module';
+import { SystemErrorsInfraModule } from './infra/system-errors/system-errors.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { ChannelsModule } from './modules/channels/channels.module';
 import { ChatbotsModule } from './modules/chatbots/chatbots.module';
@@ -62,6 +63,7 @@ export class AppModule {
           geminiModels: overrides.geminiModels,
           fetch: overrides.fetch,
         }),
+        SystemErrorsInfraModule,
         AuthModule,
         RealtimeModule,
         UsersModule,

@@ -2,11 +2,16 @@
 import {
   createMessengerConnector,
   createS3Storage,
+  getLarkErrorConfig,
   maybeScheduleChatbotReply,
+  safeErrorMessage,
   type ChannelConnector,
+  type CredentialsCipher,
   type MediaStorage,
   type PipelineDeps,
   type RealtimePublisher,
+  type SystemErrorDeps,
+  type SystemErrorLogger,
 } from '@dezon/core';
 import { createDb, type Db } from '@dezon/db';
 import type { ChannelType } from '@dezon/shared';
@@ -25,12 +30,65 @@ import { INBOUND_MAX_MEDIA_BYTES } from './config';
 import type { Logger } from './logger';
 import { closeRedis, createRedisConnection } from './redis';
 
+/**
+ * PipelineDeps + `systemErrors` (inbound/tải lại tệp/outbound/đồng bộ báo lỗi kho tệp, kênh mất kết nối). Viết dạng
+ * giao để vẫn đúng kiểu dù PipelineDeps khai báo `systemErrors?` hay chưa.
+ */
+export type WorkerPipelineDeps = PipelineDeps & { systemErrors: SystemErrorDeps };
+
 export interface PipelineRuntime {
   db: Db;
-  deps: PipelineDeps;
+  deps: WorkerPipelineDeps;
   /** Chatbot AI: deps cho job ai-reply; enabled = có GEMINI_API_KEY. */
   ai: AiRuntime;
+  /** Thông báo lỗi hệ thống tới nhóm Lark nhận lỗi (cùng object với deps.systemErrors). */
+  systemErrors: SystemErrorDeps;
   close: () => Promise<void>;
+}
+
+/**
+ * SystemErrorDeps của worker (thẻ lỗi hệ thống → nhóm Lark nhận lỗi app_settings 'lark_errors'): APP_URL cho nút trên
+ * thẻ, cipher giải mã secret nhóm lỗi, đồng hồ của pipeline. Thuần — tách riêng để test.
+ */
+export function buildSystemErrorDeps(
+  env: Pick<Env, 'APP_URL'>,
+  pipeline: Pick<PipelineDeps, 'cipher' | 'ctx' | 'fetch'>,
+  logger: SystemErrorLogger,
+): SystemErrorDeps {
+  return {
+    cipher: pipeline.cipher,
+    logger,
+    appUrl: env.APP_URL,
+    now: () => pipeline.ctx.now(),
+    ...(pipeline.fetch ? { fetch: pipeline.fetch } : {}),
+  };
+}
+
+/**
+ * Lúc khởi động: chưa cấu hình nhóm Lark nhận lỗi ⇒ log warn một lần (lỗi hệ thống khi đó chỉ ghi log, không gửi vào
+ * nhóm nghiệp vụ). Không chặn khởi động; luôn resolve.
+ */
+export async function checkLarkErrorGroup(
+  db: Db,
+  cipher: CredentialsCipher,
+  logger: Pick<SystemErrorLogger, 'info' | 'warn'>,
+  getConfig: typeof getLarkErrorConfig = getLarkErrorConfig,
+): Promise<boolean> {
+  try {
+    const config = await getConfig(db, cipher);
+    if (config) {
+      logger.info({}, 'Đã cấu hình nhóm Lark nhận thông báo lỗi');
+      return true;
+    }
+    logger.warn(
+      {},
+      'Chưa cấu hình nhóm Lark nhận thông báo lỗi (Quản trị → Cài đặt → Lark): lỗi hệ thống chỉ ghi log',
+    );
+    return false;
+  } catch (error) {
+    logger.warn({ err: safeErrorMessage(error) }, 'Không đọc được cấu hình nhóm Lark nhận thông báo lỗi');
+    return false;
+  }
 }
 
 /** RealtimePublisher qua Redis: API (Socket.IO + redis-adapter cùng Redis) chuyển tới client. */
@@ -90,26 +148,36 @@ export function createPipelineRuntime(env: Env, logger: Logger): PipelineRuntime
   const redis = createRedisConnection(env.REDIS_URL, { connectionName: 'dezon-worker:realtime' });
   redis.on('error', (error) => logger.warn({ err: error }, 'Lỗi kết nối Redis (realtime)'));
 
-  const deps: PipelineDeps = {
+  const cipher: CredentialsCipher = {
+    encryptJson: (value) => encryptJson(value, key),
+    decryptJson: <T>(payload: string) => decryptJson<T>(payload, key),
+  };
+  const ctx: PipelineDeps['ctx'] = {
+    signUrl: (storageKey) => storage.signedUrl(storageKey),
+    now: () => new Date(),
+    policy: {
+      metaHumanAgentEnabled: env.META_HUMAN_AGENT_ENABLED,
+      zaloOaAllowPaidBot: env.ZALO_OA_ALLOW_PAID_BOT,
+    },
+    aiPauseAfterAgentMin: env.AI_PAUSE_AFTER_AGENT_MIN,
+  };
+  // Thẻ lỗi hệ thống (kho tệp, kênh mất kết nối, webhook nhóm nghiệp vụ hỏng) — chỉ tới nhóm Lark nhận lỗi.
+  const systemErrors = buildSystemErrorDeps(
+    env,
+    { cipher, ctx },
+    logger.child({ component: 'system-errors' }),
+  );
+
+  const deps: WorkerPipelineDeps = {
     connectors: createConnectors(env, logger),
     storage,
-    cipher: {
-      encryptJson: (value) => encryptJson(value, key),
-      decryptJson: <T>(payload: string) => decryptJson<T>(payload, key),
-    },
+    cipher,
     publisher: createRedisPublisher(redis),
-    ctx: {
-      signUrl: (storageKey) => storage.signedUrl(storageKey),
-      now: () => new Date(),
-      policy: {
-        metaHumanAgentEnabled: env.META_HUMAN_AGENT_ENABLED,
-        zaloOaAllowPaidBot: env.ZALO_OA_ALLOW_PAID_BOT,
-      },
-      aiPauseAfterAgentMin: env.AI_PAUSE_AFTER_AGENT_MIN,
-    },
+    ctx,
     logger,
     maxMediaBytes: INBOUND_MAX_MEDIA_BYTES,
     ownAppIds: env.META_APP_ID ? { messenger: env.META_APP_ID } : {},
+    systemErrors,
   };
 
   const ai = createAiRuntime(env, deps, logger.child({ component: 'ai' }));
@@ -137,10 +205,14 @@ export function createPipelineRuntime(env: Env, logger: Logger): PipelineRuntime
     logger.child({ component: 'attachment-retry' }),
   );
 
+  // Nhắc một lần lúc khởi động nếu chưa cấu hình nhóm nhận lỗi (không chặn khởi động).
+  void checkLarkErrorGroup(handle.db, cipher, systemErrors.logger);
+
   return {
     db: handle.db,
     deps,
     ai,
+    systemErrors,
     close: async () => {
       sweeper.stop();
       await attachmentRetry.stop();

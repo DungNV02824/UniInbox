@@ -129,7 +129,7 @@ export class ConversationAiService {
    * Bot của hội thoại bật "Gửi Lark khi bấm nút" ⇒ gửi thẻ Lark (vd. "✅ Nghiệm thu" / "☑️ Đã chuyển tiền" / "❌ Không đạt" kèm lý do) kèm
    * tóm tắt yêu cầu chuyển người. Chỉ báo khi lần bấm này thật sự đổi trạng thái (bấm lại không gửi trùng).
    * Lỗi Lark chỉ log: thao tác của nhân viên đã lưu. Gửi theo nhóm Lark của bot (notifyConversationLark); env LARK_*
-   * chỉ dùng cho nhóm chung khi admin chưa từng lưu cấu hình Lark.
+   * chỉ dùng cho nhóm chung khi admin chưa từng lưu cấu hình Lark. Webhook nhóm hỏng ⇒ core báo nhóm nhận lỗi.
    */
   private async notifyHandoffAction(
     viewer: Viewer,
@@ -165,6 +165,8 @@ export class ConversationAiService {
             secret: this.config.LARK_WEBHOOK_SECRET ?? null,
           },
           logger: this.logger,
+          // Nhóm nghiệp vụ hỏng (LarkNotifyError) ⇒ core báo nhóm nhận lỗi; gửi lại được ⇒ thẻ "đã gửi lại được".
+          appUrl: this.config.APP_URL,
         },
       );
     } catch (error) {

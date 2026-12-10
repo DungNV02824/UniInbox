@@ -1,10 +1,13 @@
-// Gọi API "Cài đặt" (admin): giờ làm việc, Lark (nhóm chung + nhóm theo chatbot), công tắc AI tổng.
+// Gọi API "Cài đặt" (admin): giờ làm việc, Lark (nhóm chung + nhóm theo chatbot + nhóm nhận thông báo lỗi), công tắc AI
+// tổng.
 import type {
   AiSettings,
   BusinessHours,
   CreateLarkGroupRequest,
+  LarkErrorSettingsDto,
   LarkGroupDto,
   LarkSettingsDto,
+  UpdateLarkErrorSettingsRequest,
   UpdateLarkGroupRequest,
   UpdateLarkSettingsRequest,
 } from '@dezon/shared';
@@ -15,6 +18,8 @@ export const settingsKeys = {
   lark: ['settings', 'lark'] as const,
   /** Không đặt dưới ['settings','lark'] để setQueryData/invalidate cấu hình chung không đụng danh sách nhóm. */
   larkGroups: ['settings', 'lark-groups'] as const,
+  /** Nhóm nhận thông báo lỗi hệ thống — cũng tách khỏi ['settings','lark'] vì cùng lý do. */
+  larkErrors: ['settings', 'lark-errors'] as const,
   ai: ['settings', 'ai'] as const,
 };
 
@@ -54,6 +59,17 @@ export const settingsApi = {
   testLarkGroup(id: string) {
     return api.request<unknown>(`/settings/lark/groups/${encodeURIComponent(id)}/test`, { method: 'POST' });
   },
+  /** Nhóm nhận thông báo LỖI HỆ THỐNG (chỉ một nhóm, tách hẳn khỏi nhóm nghiệp vụ). */
+  getLarkErrors() {
+    return api.request<LarkErrorSettingsDto>('/settings/lark/errors');
+  },
+  putLarkErrors(body: UpdateLarkErrorSettingsRequest) {
+    return api.request<LarkErrorSettingsDto>('/settings/lark/errors', { method: 'PUT', body });
+  },
+  /** Gửi thẻ thử vào nhóm lỗi ĐÃ LƯU (chưa cấu hình ⇒ 400, Lark từ chối ⇒ 502 kèm lý do). */
+  testLarkErrors() {
+    return api.request<unknown>('/settings/lark/errors/test', { method: 'POST' });
+  },
   getAi() {
     return api.request<AiSettings>('/settings/ai');
   },
@@ -80,10 +96,24 @@ export function buildLarkRequest(form: LarkFormValues): UpdateLarkSettingsReques
   return body;
 }
 
-/** Có gì khác so với cấu hình đã lưu không. */
-export function isLarkDirty(form: LarkFormValues, saved: LarkSettingsDto | undefined): boolean {
+/** Có gì khác so với cấu hình đã lưu không (dùng chung cho nhóm chung và nhóm nhận lỗi — cùng dạng DTO). */
+export function isLarkDirty(
+  form: LarkFormValues,
+  saved: LarkSettingsDto | LarkErrorSettingsDto | undefined,
+): boolean {
   if (form.webhookUrl.trim() !== (saved?.webhookUrl ?? '')) return true;
   if (form.secret.mode === 'clear') return !!saved?.hasSecret;
   if (form.secret.mode === 'set') return form.secret.value.trim().length > 0;
   return false;
+}
+
+/** Chữ gợi ý (title) của nút "Gửi thử": phải lưu webhook và không còn thay đổi chưa lưu. */
+export function larkTestButtonTitle(
+  saved: Pick<LarkSettingsDto, 'webhookUrl'>,
+  dirty: boolean,
+  readyTitle: string,
+): string {
+  if (!saved.webhookUrl) return 'Lưu Webhook URL trước khi gửi thử';
+  if (dirty) return 'Lưu thay đổi trước khi gửi thử';
+  return readyTitle;
 }

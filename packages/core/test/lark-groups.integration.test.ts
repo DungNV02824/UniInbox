@@ -1,6 +1,8 @@
 // "Nhóm Lark theo chatbot": CRUD nhóm + chọn nơi gửi (getLarkTargets) + mọi chỗ gửi Lark của worker (chuyển người,
-// nhắc lại, từ khóa báo nhân viên). Postgres thật (Testcontainers), Redis/scheduler/LLM/Lark giả.
+// nhắc lại, từ khóa báo nhân viên) + chặn thẻ tự động khi AI tạm ngừng + báo NHÓM NHẬN LỖI khi webhook nghiệp vụ hỏng.
+// Postgres thật (Testcontainers), Redis/scheduler/LLM/Lark giả.
 import {
+  appSettings,
   auditLogs,
   chatbots,
   handoffs,
@@ -9,9 +11,10 @@ import {
   type ChannelAccount,
   type Chatbot,
 } from '@dezon/db';
-import { LARK_GROUP_LIMITS } from '@dezon/shared';
+import { LARK_GLOBAL_GROUP_LABEL, LARK_GROUP_LIMITS, SYSTEM_ERROR_TITLES } from '@dezon/shared';
 import { eq, like, sql } from 'drizzle-orm';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { LarkNotifyError } from '../src/ai/errors';
 import {
   conversationChatbotId,
   createLarkGroup,
@@ -28,10 +31,26 @@ import { buildHandoffLarkCard } from '../src/ai/lark';
 import { escalateConversation, processHandoffReminderJob } from '../src/ai/runtime';
 import { notifyStaffKeyword } from '../src/ai/notify-staff';
 import { deleteChatbot } from '../src/ai/service';
+import { putLarkErrorSettings, putLarkSettings } from '../src/ai/settings';
 import type { CredentialsCipher } from '../src/channels/service';
+import { reportLarkWebhookFailure, reportLarkWebhookOk } from '../src/system-errors/adapters';
+import { LEGACY_AI_OUTAGE_LARK_KEY_PREFIX, systemErrorKey } from '../src/system-errors/keys';
+import { SYSTEM_ERROR_FLAP_WINDOW_MS } from '../src/system-errors/notifier';
 import { InboxNotFoundError, InboxValidationError } from '../src/inbox/errors';
 import { createAiKit, LARK_URL, silentLogger, type AiTestKit } from './helpers/ai-fakes';
 import { createChannel, createConversation, makeCtx, startTestDb, type TestDb } from './inbox-fixtures';
+
+// Theo dõi lời gọi báo lỗi webhook nhưng vẫn chạy hàm thật (notifier của nhóm nhận lỗi).
+vi.mock('../src/system-errors/adapters', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/system-errors/adapters')>();
+  return {
+    ...actual,
+    reportLarkWebhookFailure: vi.fn(actual.reportLarkWebhookFailure),
+    reportLarkWebhookOk: vi.fn(actual.reportLarkWebhookOk),
+  };
+});
+const failureSpy = vi.mocked(reportLarkWebhookFailure);
+const okSpy = vi.mocked(reportLarkWebhookOk);
 
 let t: TestDb;
 let channel: ChannelAccount;
@@ -79,6 +98,9 @@ beforeEach(async () => {
   kit = createAiKit(ctx);
   kit.deps.cipher = cipher;
   await clearGroups();
+  await t.db.delete(appSettings);
+  failureSpy.mockClear();
+  okSpy.mockClear();
 });
 
 describe('CRUD nhóm Lark', () => {
@@ -279,14 +301,14 @@ describe('getLarkTargets', () => {
     await createLarkGroup(t.db, t.admin.id, { name: 'C', webhookUrl: HOOK_C }, cipher);
 
     expect(await getLarkTargets(t.db, cipher, { chatbotId: inGroups.id }, ENV)).toEqual([
-      { larkGroupId: a.id, webhookUrl: HOOK_A, secret: 'sa' },
-      { larkGroupId: b.id, webhookUrl: HOOK_B, secret: null },
+      { larkGroupId: a.id, name: 'A', webhookUrl: HOOK_A, secret: 'sa' },
+      { larkGroupId: b.id, name: 'B', webhookUrl: HOOK_B, secret: null },
     ]);
     expect(await getLarkTargets(t.db, cipher, { chatbotId: free.id }, ENV)).toEqual([
-      { larkGroupId: null, ...ENV },
+      { larkGroupId: null, name: null, ...ENV },
     ]);
     expect(await getLarkTargets(t.db, cipher, { chatbotId: null }, ENV)).toEqual([
-      { larkGroupId: null, ...ENV },
+      { larkGroupId: null, name: null, ...ENV },
     ]);
     expect(await getLarkTargets(t.db, cipher, { chatbotId: free.id })).toEqual([]);
     // Bot trong nhóm KHÔNG cần nhóm chung.
@@ -312,14 +334,14 @@ describe('getLarkTargets', () => {
     const warns: unknown[] = [];
     const logger = { warn: (obj: object) => void warns.push(obj) };
     expect(await getLarkTargets(t.db, cipher, { chatbotId: bot.id }, ENV, logger)).toEqual([
-      { larkGroupId: a.id, webhookUrl: HOOK_A, secret: null },
+      { larkGroupId: a.id, name: 'A', webhookUrl: HOOK_A, secret: null },
     ]);
     expect(warns).toEqual([{ larkGroupId: broken.id, chatbotId: bot.id }]);
 
     await t.db.update(larkGroups).set({ webhookUrl: HOOK_C }).where(eq(larkGroups.id, a.id));
     await t.db.delete(larkGroups).where(eq(larkGroups.webhookUrl, HOOK_A));
     expect(await getLarkTargets(t.db, cipher, { chatbotId: bot.id }, ENV, logger)).toEqual([
-      { larkGroupId: a.id, webhookUrl: HOOK_C, secret: null },
+      { larkGroupId: a.id, name: 'A', webhookUrl: HOOK_C, secret: null },
     ]);
   });
 
@@ -418,5 +440,185 @@ describe('các chỗ gửi Lark của worker', () => {
       createdBy: 'ai',
     });
     expect(kit.lark.calls.map((c) => c.url)).toEqual([LARK_URL]);
+  });
+});
+
+describe('notifyConversationLark — AI tạm ngừng / nhóm nhận lỗi', () => {
+  const ERR_HOOK = 'https://open.larksuite.com/open-apis/bot/v2/hook/nhom-loi';
+  const APP_URL = 'https://inbox.test';
+  const card = buildHandoffLarkCard({
+    contactName: 'Chị Mai',
+    channelName: 'Fanpage',
+    reasonLabel: 'Khác',
+    summary: 'Thử',
+    conversationUrl: 'https://inbox.test/inbox/x',
+  });
+
+  /** fetch giả: webhook trong `failing` ⇒ Lark 19001 (token webhook hết hạn); còn lại ⇒ code 0. */
+  function larkFetch(failing: Set<string>) {
+    const calls: { url: string; body: Record<string, unknown> }[] = [];
+    const fn = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown> });
+      const body = failing.has(url)
+        ? { code: 19001, msg: 'param invalid: incoming webhook access token invalid' }
+        : { code: 0 };
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as typeof fetch;
+    return { fn, calls };
+  }
+
+  async function twoGroupConversation() {
+    const bot = await createBot();
+    const a = await createLarkGroup(
+      t.db,
+      t.admin.id,
+      { name: 'A', webhookUrl: HOOK_A, chatbotIds: [bot.id] },
+      cipher,
+    );
+    const b = await createLarkGroup(
+      t.db,
+      t.admin.id,
+      { name: 'B', webhookUrl: HOOK_B, chatbotIds: [bot.id] },
+      cipher,
+    );
+    const conv = await createConversation(t.db, { channel, contactName: 'Chị Mai', chatbotId: bot.id });
+    return { a, b, conv };
+  }
+
+  it('AI tạm ngừng (đợt mới hoặc dòng cũ ai_outage_lark:*) ⇒ thẻ TỰ ĐỘNG bị bỏ ở MỌI nhóm; thẻ nhân viên vẫn gửi', async () => {
+    const { conv } = await twoGroupConversation();
+    const lark = larkFetch(new Set());
+    const infos: object[] = [];
+    const logger = { warn: () => undefined, info: (obj: object) => void infos.push(obj) };
+    const send = (automatic: boolean) =>
+      notifyConversationLark(t.db, cipher, { conversationId: conv.id }, card, {
+        fetch: lark.fn,
+        logger,
+        automatic,
+        appUrl: APP_URL,
+      });
+
+    // Chưa có đợt ⇒ gửi bình thường.
+    expect(await send(true)).toEqual({ sent: 2, targets: 2, suppressed: 0 });
+
+    for (const key of [systemErrorKey({ kind: 'ai_outage' }), `${LEGACY_AI_OUTAGE_LARK_KEY_PREFIX}abc123`]) {
+      await t.db.insert(appSettings).values({ key, value: { since: new Date().toISOString() } });
+      lark.calls.length = 0;
+      infos.length = 0;
+      expect(await send(true)).toEqual({ sent: 0, targets: 0, suppressed: 2 });
+      expect(lark.calls).toEqual([]);
+      expect(infos).toHaveLength(2);
+      expect(infos[0]).toMatchObject({ conversationId: conv.id, reason: 'ai_outage' });
+      // Thẻ do nhân viên bấm (API) ⇒ không bị chặn.
+      expect(await send(false)).toEqual({ sent: 2, targets: 2, suppressed: 0 });
+      expect(lark.calls.map((c) => c.url).sort()).toEqual([HOOK_A, HOOK_B]);
+      await t.db.delete(appSettings).where(eq(appSettings.key, key));
+    }
+    // Hết đợt ⇒ gửi lại bình thường.
+    expect(await send(true)).toEqual({ sent: 2, targets: 2, suppressed: 0 });
+  });
+
+  it('nhóm nghiệp vụ hỏng (LarkNotifyError) ⇒ reportLarkWebhookFailure theo nhóm; gửi được ⇒ reportLarkWebhookOk', async () => {
+    const { a, b, conv } = await twoGroupConversation();
+    const lark = larkFetch(new Set([HOOK_A]));
+    const now = () => new Date('2026-12-10T03:00:00Z');
+    const res = await notifyConversationLark(t.db, cipher, { conversationId: conv.id }, card, {
+      fetch: lark.fn,
+      now,
+      logger: silentLogger,
+      appUrl: APP_URL,
+    });
+    expect(res).toEqual({ sent: 1, targets: 2, suppressed: 0 });
+    expect(failureSpy).toHaveBeenCalledTimes(1);
+    const [, deps, input] = failureSpy.mock.calls[0]!;
+    expect(input).toMatchObject({ larkGroupId: a.id, groupName: 'A' });
+    expect(input.error).toBeInstanceOf(LarkNotifyError);
+    expect((input.error as Error).message).toContain('19001');
+    expect(deps).toMatchObject({ cipher, appUrl: APP_URL, fetch: lark.fn, now });
+    expect(okSpy).toHaveBeenCalledTimes(1);
+    expect(okSpy.mock.calls[0]![2]).toEqual({ larkGroupId: b.id, groupName: 'B' });
+  });
+
+  it('nhóm chung hỏng ⇒ groupName "Nhóm chung", larkGroupId null; không có appUrl ⇒ chỉ log (không báo)', async () => {
+    const bot = await createBot();
+    const conv = await createConversation(t.db, { channel, contactName: 'Chị Lan', chatbotId: bot.id });
+    const lark = larkFetch(new Set([LARK_URL]));
+    const opts = { fetch: lark.fn, fallback: { webhookUrl: LARK_URL }, logger: silentLogger };
+    expect(await notifyConversationLark(t.db, cipher, { conversationId: conv.id }, card, opts)).toEqual({
+      sent: 0,
+      targets: 1,
+      suppressed: 0,
+    });
+    expect(failureSpy).not.toHaveBeenCalled();
+    expect(okSpy).not.toHaveBeenCalled();
+
+    await notifyConversationLark(t.db, cipher, { conversationId: conv.id }, card, {
+      ...opts,
+      appUrl: APP_URL,
+    });
+    expect(failureSpy).toHaveBeenCalledTimes(1);
+    expect(failureSpy.mock.calls[0]![2]).toMatchObject({
+      larkGroupId: null,
+      groupName: LARK_GLOBAL_GROUP_LABEL,
+    });
+  });
+
+  it('báo lỗi hỏng (ném) ⇒ lượt gửi vẫn trả kết quả bình thường', async () => {
+    const { conv } = await twoGroupConversation();
+    const lark = larkFetch(new Set([HOOK_A]));
+    failureSpy.mockRejectedValueOnce(new Error('DB hỏng'));
+    okSpy.mockRejectedValueOnce(new Error('DB hỏng'));
+    expect(
+      await notifyConversationLark(t.db, cipher, { conversationId: conv.id }, card, {
+        fetch: lark.fn,
+        logger: silentLogger,
+        appUrl: APP_URL,
+      }),
+    ).toEqual({ sent: 1, targets: 2, suppressed: 0 });
+  });
+
+  it('đầu-cuối: thẻ lỗi CHỈ tới nhóm nhận lỗi (một thẻ trong 24 giờ), gửi lại được ⇒ thẻ "đã gửi lại được"; nhóm lỗi hỏng ⇒ không đệ quy', async () => {
+    const { conv } = await twoGroupConversation();
+    // Nhóm chung nghiệp vụ cũng cấu hình — KHÔNG được nhận thẻ lỗi.
+    await putLarkSettings(t.db, t.admin.id, { webhookUrl: LARK_URL }, cipher);
+    await putLarkErrorSettings(t.db, t.admin.id, { webhookUrl: ERR_HOOK }, cipher);
+    const failing = new Set([HOOK_A]);
+    const lark = larkFetch(failing);
+    const send = (now?: () => Date) =>
+      notifyConversationLark(t.db, cipher, { conversationId: conv.id }, card, {
+        fetch: lark.fn,
+        logger: silentLogger,
+        appUrl: APP_URL,
+        ...(now ? { now } : {}),
+      });
+    const titles = (url: string) =>
+      lark.calls
+        .filter((c) => c.url === url)
+        .map((c) => (c.body.card as { header: { title: { content: string } } }).header.title.content);
+
+    await send();
+    await send();
+    expect(titles(ERR_HOOK)).toEqual([SYSTEM_ERROR_TITLES.lark_webhook.started]);
+    // Thẻ lỗi không lộ webhook của nhóm nghiệp vụ.
+    expect(JSON.stringify(lark.calls.find((c) => c.url === ERR_HOOK)!.body)).not.toContain('nhom-a');
+    expect(lark.calls.filter((c) => c.url === LARK_URL)).toEqual([]);
+    expect(lark.calls.filter((c) => c.url === HOOK_B)).toHaveLength(2);
+
+    failing.delete(HOOK_A);
+    await send();
+    expect(titles(ERR_HOOK)).toEqual([
+      SYSTEM_ERROR_TITLES.lark_webhook.started,
+      SYSTEM_ERROR_TITLES.lark_webhook.resolved,
+    ]);
+
+    // Nhóm nhận lỗi cũng hỏng ⇒ chỉ log: không gửi thêm vào nhóm nghiệp vụ nào, không lặp. Lỗi lại SAU cửa sổ chống
+    // chập chờn (vừa hết lỗi mà lỗi lại ngay ⇒ notifier hoãn thẻ, không gửi gì) ⇒ đợt mới thử gửi đúng một lần tới nhóm lỗi.
+    failing.add(HOOK_A);
+    failing.add(ERR_HOOK);
+    lark.calls.length = 0;
+    const later = new Date(Date.now() + SYSTEM_ERROR_FLAP_WINDOW_MS.lark_webhook + 60_000);
+    expect(await send(() => later)).toEqual({ sent: 1, targets: 2, suppressed: 0 });
+    expect(lark.calls.map((c) => c.url).sort()).toEqual([HOOK_A, HOOK_B, ERR_HOOK].sort());
   });
 });

@@ -10,6 +10,9 @@ import {
   AttachmentStoreError,
   downloadAndStoreAttachment,
   isPermanentAttachmentError,
+  reportAttachmentStored,
+  reportAttachmentStoreFailure,
+  type StorageHealthDeps,
 } from './attachment-download';
 import {
   ATTACHMENT_RETRY_MAX_ATTEMPTS,
@@ -32,7 +35,7 @@ export {
   isAttachmentRetryDue,
   isAttachmentRetryPending,
 } from './attachment-retry-policy';
-export { ATTACHMENT_STORE_TIMEOUT_MS } from './attachment-download';
+export { ATTACHMENT_STORE_TIMEOUT_MS, type StorageHealthDeps } from './attachment-download';
 export { safeErrorMessage } from './helpers';
 
 /** Số tin tối đa mỗi lượt quét (mỗi tin thường 1–3 tệp). */
@@ -40,10 +43,12 @@ export const ATTACHMENT_RETRY_BATCH_SIZE = 50;
 /** Số tin tải song song trong một lượt. */
 export const ATTACHMENT_RETRY_CONCURRENCY = 3;
 
+/** `systemErrors` (tùy chọn): lỗi kho ⇒ báo nhóm Lark nhận lỗi; tải lại được ⇒ báo kho hoạt động lại. */
 export type AttachmentRetryDeps = Pick<
   PipelineDeps,
   'storage' | 'maxMediaBytes' | 'fetch' | 'publisher' | 'ctx' | 'logger'
->;
+> &
+  StorageHealthDeps;
 
 export interface AttachmentRetryOptions {
   /** Cố định đồng hồ (test). Mặc định deps.ctx.now(), đọc lại lúc nhận lượt từng tin. */
@@ -76,6 +81,12 @@ export interface AttachmentRetryResult {
   superseded: number;
   /** Lượt quét dừng sớm vì lỗi kho. */
   stoppedOnStorageError: boolean;
+}
+
+/** Sức khỏe kho trong một lượt quét: có ghi được tệp nào / có gặp lỗi kho thật không. */
+interface StoreHealth {
+  stored: boolean;
+  storageFailed: boolean;
 }
 
 interface Claimed {
@@ -116,6 +127,8 @@ export async function retryFailedAttachments(
     stoppedOnStorageError: false,
   };
 
+  const health: StoreHealth = { stored: false, storageFailed: false };
+
   const ids = await findCandidateMessageIds(db, now, batchSize);
   result.candidates = ids.length;
   let next = 0;
@@ -125,7 +138,7 @@ export async function retryFailedAttachments(
       const id = ids[next++];
       if (!id) return;
       try {
-        await retryMessage(db, deps, id, clock, options.storeTimeoutMs, result);
+        await retryMessage(db, deps, id, clock, options.storeTimeoutMs, result, health);
       } catch (error) {
         // Lỗi truy vấn của drizzle chứa params (URL CDN có token) ⇒ chỉ log thông điệp đã lọc.
         deps.logger.warn({ messageId: id, err: safeErrorMessage(error) }, 'Tải lại tệp đính kèm lỗi');
@@ -133,6 +146,8 @@ export async function retryFailedAttachments(
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, workerLoop));
+  // Ghi được tệp (kể cả tệp bị nơi khác sửa trước) và lượt này không gặp lỗi kho ⇒ kho hoạt động lại.
+  if (health.stored && !health.storageFailed) await reportAttachmentStored(db, deps);
   return result;
 }
 
@@ -188,6 +203,7 @@ async function retryMessage(
   clock: () => Date,
   storeTimeoutMs: number | undefined,
   result: AttachmentRetryResult,
+  health: StoreHealth,
 ): Promise<void> {
   const claimed = await claim(db, messageId, clock());
   if (!claimed || claimed.length === 0) return;
@@ -208,8 +224,12 @@ async function retryMessage(
           },
           storeTimeoutMs !== undefined ? { storeTimeoutMs } : {},
         );
+        health.stored = true;
         return { index, url, kind: 'stored', stored };
       } catch (error) {
+        // Lỗi GHI kho thật (không phải 4xx / link nền tảng) ⇒ báo nhóm Lark nhận lỗi (một thẻ mỗi đợt).
+        if (await reportAttachmentStoreFailure(db, deps, error, 'attachment_retry'))
+          health.storageFailed = true;
         const kind =
           error instanceof AttachmentStoreError
             ? 'storage'

@@ -18,7 +18,7 @@ import { resolveOpenHandoffs } from '../inbox/commands';
 import type { DbLike } from '../inbox/read-model';
 import type { InboxContext } from '../inbox/types';
 import { notAutomatedEcho } from '../pipeline/automation-echo';
-import { listRecoverableAiOutageModels } from './ai-outage-claims';
+import { getAiOutageRecoveryPlan } from './ai-outage-claims';
 import { recoverAiOutageLark } from './ai-outage-lark';
 import { aiOutageResumableSql } from './auto-resume-sql';
 import { botCanSend, emitConversationUpdated, emitMessagesCreated, errorText } from './delivery';
@@ -553,7 +553,10 @@ export interface AiOutageResumeResult {
   missed?: number;
   missedKicked?: number;
   missedDropped?: number;
-  /** Số nhóm Lark hết trạng thái "AI tạm ngừng" (đã gửi thẻ "AI hoạt động lại") trong lượt này — chỉ có khi > 0. */
+  /**
+   * 1 = lượt này kết thúc đợt "AI tạm ngừng" (đã thử gửi thẻ "AI hoạt động lại" tới nhóm nhận lỗi; thông báo Lark tự
+   * động tới các nhóm nghiệp vụ trở lại). Không có ⇒ đợt chưa kết thúc / không có đợt.
+   */
   larkRecovered?: number;
 }
 
@@ -733,12 +736,12 @@ async function runResume(
 }
 
 /**
- * Thẻ Lark "AI tạm ngừng" (ai-outage-lark): còn nhóm đã báo ⇒ gọi thử các model đã lỗi của các nhóm đó (dùng chung
- * kết quả gọi thử của lượt — không có hội thoại chờ trả lại vẫn gọi thử, vì nhóm phải được báo khi AI chạy lại) ⇒
- * recoverAiOutageLark với các model "hết lỗi AI": gọi thử được, hoặc hỏng vì lỗi KHÔNG phải AI ngừng hoạt động (404 sai
- * tên model sau khi admin đổi model… — isLlmOutageErrorText false; chờ model đó thì nhóm im lặng mãi). Nhóm mà mọi
- * model lỗi đã hết lỗi nhận MỘT thẻ "AI hoạt động lại". Không bấm tay ⇒ chỉ xét nhóm đã báo từ AI_OUTAGE_LARK_MIN_MS
- * trở lên (chống thẻ dồn khi AI chập chờn). Lỗi chỉ log.
+ * Đợt "AI tạm ngừng" (ai-outage-lark): còn đợt (dòng `system_error:ai_outage` hoặc dòng cũ `ai_outage_lark:*`) và đợt
+ * đã đủ lâu (không bấm tay ⇒ từ AI_OUTAGE_LARK_MIN_MS trở lên — chống thẻ dồn khi AI chập chờn; bấm tay ⇒ ngay) ⇒ gọi
+ * thử các model đã lỗi trong đợt (dùng chung kết quả gọi thử của lượt — không có hội thoại chờ trả lại vẫn gọi thử, vì
+ * đợt phải kết thúc khi AI chạy lại) ⇒ recoverAiOutageLark với các model "hết lỗi AI": gọi thử được, hoặc hỏng vì lỗi
+ * KHÔNG phải AI ngừng hoạt động (404 sai tên model sau khi admin đổi model… — isLlmOutageErrorText false; chờ model đó
+ * thì các nhóm im lặng mãi). Mọi model hết lỗi ⇒ kết thúc đợt, MỘT thẻ "AI hoạt động lại" tới nhóm nhận lỗi. Lỗi chỉ log.
  */
 async function recoverOutageLark(
   db: Db,
@@ -750,16 +753,17 @@ async function recoverOutageLark(
   probes: ReadonlyMap<string, ProbeResult>,
 ): Promise<void> {
   try {
-    const models = await listRecoverableAiOutageModels(db, now, manual);
-    if (models.length === 0) return;
-    for (const model of models) await probe(model);
-    const okModels = models.filter((model) => {
+    const plan = await getAiOutageRecoveryPlan(db, now, manual);
+    if (!plan.due) return;
+    for (const model of plan.models) await probe(model);
+    const okModels = plan.models.filter((model) => {
       const out = probes.get(model);
       if (!out) return false;
       return out.ok || !isLlmOutageErrorText(`${LLM_CALL_ERROR_PREFIX}${out.error}`);
     });
+    if (okModels.length < plan.models.length) return;
     const out = await recoverAiOutageLark(db, deps, { okModels, manual });
-    if (out.cleared > 0) result.larkRecovered = out.cleared;
+    if (out.cleared) result.larkRecovered = 1;
   } catch (error) {
     deps.logger.warn({ err: errorText(error) }, 'Không xử lý được thẻ Lark "AI hoạt động lại"');
   }

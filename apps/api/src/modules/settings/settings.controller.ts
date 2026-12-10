@@ -6,10 +6,13 @@ import {
   businessHoursSchema,
   type CreateLarkGroupRequest,
   createLarkGroupSchema,
+  type LarkErrorSettingsDto,
   type LarkGroupDto,
   type LarkSettingsDto,
   type UpdateLarkGroupRequest,
   updateLarkGroupSchema,
+  type UpdateLarkErrorSettingsRequest,
+  updateLarkErrorSettingsSchema,
   type UpdateLarkSettingsRequest,
   updateLarkSettingsSchema,
 } from '@dezon/shared';
@@ -57,6 +60,28 @@ export class SettingsController {
   @HttpCode(HttpStatus.OK)
   testLark(): Promise<{ ok: true }> {
     return this.settings.testLark();
+  }
+
+  /** Nhóm nhận thông báo LỖI HỆ THỐNG (riêng, không phải nhóm nghiệp vụ). Secret không trả ra (chỉ `hasSecret`). */
+  @Get('lark/errors')
+  getLarkErrors(): Promise<LarkErrorSettingsDto> {
+    return this.settings.getLarkErrors();
+  }
+
+  /** `webhookUrl` null = tắt (lỗi chỉ ghi log). `secret`: bỏ qua = giữ, null/'' = xóa. */
+  @Put('lark/errors')
+  putLarkErrors(
+    @CurrentUser() user: AuthUser,
+    @Body(new ZodValidationPipe(updateLarkErrorSettingsSchema)) body: UpdateLarkErrorSettingsRequest,
+  ): Promise<LarkErrorSettingsDto> {
+    return this.settings.putLarkErrors(user.id, body);
+  }
+
+  /** Gửi thẻ thử tới nhóm nhận thông báo lỗi. 400 nếu chưa cấu hình, 502 nếu Lark từ chối. */
+  @Post('lark/errors/test')
+  @HttpCode(HttpStatus.OK)
+  testLarkErrors(): Promise<{ ok: true }> {
+    return this.settings.testLarkErrors();
   }
 
   /** Nhóm Lark theo chatbot (theo tên). Secret không trả ra (chỉ `hasSecret`). */

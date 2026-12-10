@@ -5,6 +5,8 @@ import {
   channelSyncJobId,
   InboxNotFoundError,
   listChannels,
+  reportChannelReconnected,
+  type SystemErrorDeps,
   writeSyncState,
 } from '@dezon/core';
 import { channelAccounts, type Db } from '@dezon/db';
@@ -16,6 +18,7 @@ import { withTimeout } from '../../common/with-timeout';
 import { APP_CONFIG, type AppConfig } from '../../config';
 import { DB } from '../../infra/db/db.constants';
 import { CHANNEL_SYNC_QUEUE, ENQUEUE_TIMEOUT_MS } from '../../infra/queue/queue.constants';
+import { SYSTEM_ERROR_DEPS } from '../../infra/system-errors/system-errors.constants';
 
 /**
  * jobId cố định theo kênh => không chạy chồng 2 lần đồng bộ lịch sử. Xóa job khi xong/lỗi hẳn để
@@ -44,13 +47,19 @@ export class ChannelSyncService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
     @Inject(DB) private readonly db: Db,
     @Inject(CHANNEL_SYNC_QUEUE) private readonly queue: Queue,
+    @Inject(SYSTEM_ERROR_DEPS) private readonly systemErrors: SystemErrorDeps,
   ) {}
 
   /**
-   * Sau khi kết nối Page thành công: tự đẩy job đồng bộ lịch sử. Không bao giờ ném lỗi (kết nối
-   * đã xong, đồng bộ lỗi chỉ ghi vào sync.lastError). Trả DTO đọc lại (kèm sync mới).
+   * Sau khi kết nối Page thành công: Trang đang có đợt "mất kết nối" ⇒ kết thúc đợt (thẻ "Trang đã kết nối lại" tới
+   * nhóm nhận lỗi; rẻ, không bao giờ ném) rồi tự đẩy job đồng bộ lịch sử. Không bao giờ ném lỗi (kết nối đã xong,
+   * đồng bộ lỗi chỉ ghi vào sync.lastError). Trả DTO đọc lại (kèm sync mới).
    */
   async afterConnect(channel: ChannelAccountDto): Promise<ChannelAccountDto> {
+    await reportChannelReconnected(this.db, this.systemErrors, {
+      channelAccountId: channel.id,
+      channelName: channel.displayName,
+    });
     try {
       await this.enqueueBackfill(channel.id, this.config.MESSENGER_HISTORY_DAYS);
     } catch (err) {

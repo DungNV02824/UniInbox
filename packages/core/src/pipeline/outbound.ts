@@ -4,6 +4,7 @@ import type { MessageAttachment } from '@dezon/shared';
 import { and, eq, gt, inArray, lt, ne, or, sql } from 'drizzle-orm';
 import { hasNextBotBubble } from '../ai/delivery';
 import { createSenderActionQueue } from '../ai/typing';
+import { markChannelCredentialsInvalid, reportChannelWorking, systemErrorDepsOf } from '../channels/health';
 import { loadResolvedAccount } from '../channels/service';
 import {
   PermanentSendError,
@@ -73,7 +74,12 @@ async function loadContext(db: Db, messageId: string) {
         windowSource: conversations.windowSource,
       },
       externalUserId: contactIdentities.externalUserId,
-      account: { id: channelAccounts.id, type: channelAccounts.type, status: channelAccounts.status },
+      account: {
+        id: channelAccounts.id,
+        type: channelAccounts.type,
+        status: channelAccounts.status,
+        displayName: channelAccounts.displayName,
+      },
     })
     .from(messages)
     .innerJoin(conversations, eq(conversations.id, messages.conversationId))
@@ -330,10 +336,12 @@ export async function processOutboundMessage(db: Db, deps: PipelineDeps, message
       'Gửi tin thất bại vĩnh viễn',
     );
     if (error.credentialsInvalid) {
-      await db
-        .update(channelAccounts)
-        .set({ status: 'expired', lastError: error.message })
-        .where(eq(channelAccounts.id, account.id));
+      // Token hỏng ⇒ kênh 'expired' + báo nhóm Lark nhận lỗi (một thẻ mỗi đợt).
+      await markChannelCredentialsInvalid(
+        db,
+        { systemErrors: systemErrorDepsOf(deps), logger: deps.logger },
+        { channelAccountId: account.id, error: error.message },
+      );
     }
     return fail(db, deps, messageId, conv, error.message);
   }
@@ -361,6 +369,15 @@ export async function processOutboundMessage(db: Db, deps: PipelineDeps, message
   }
 
   await markSent(db, deps, messageId, conv, progress.externalMessageId);
+  // Kênh không có đồng bộ định kỳ (Zalo…): gửi được ⇒ kênh hoạt động lại (kết thúc đợt lỗi nếu có; rẻ khi không có
+  // đợt). Messenger kết thúc đợt khi đồng bộ được / kết nối lại (gửi được chưa chắc đã hết lỗi đọc hội thoại).
+  if (account.type !== 'messenger') {
+    await reportChannelWorking(
+      db,
+      { systemErrors: systemErrorDepsOf(deps), logger: deps.logger },
+      { channelAccountId: account.id, channelName: account.displayName },
+    );
+  }
 }
 
 async function markSent(

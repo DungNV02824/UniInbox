@@ -1,5 +1,5 @@
 // Lời gọi thử AI (prompt tí hon, tool no_reply, timeout ngắn) — dùng chung cho job tự trả lại (auto-resume), nút
-// "Bật lại AI" (API) và bước xác nhận "AI tạm ngừng thật" trước khi im lặng các nhóm Lark (ai-outage-lark). Tách riêng
+// "Bật lại AI" (API) và bước xác nhận "AI tạm ngừng thật" trước khi mở đợt (ai-outage-lark). Tách riêng
 // để ai-outage-lark không phải import auto-resume (vòng import).
 import { errorText } from './delivery';
 import type { LlmClient } from './llm';

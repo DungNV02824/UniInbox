@@ -12,6 +12,7 @@ import type { DeleteChannelRequest, DeleteChannelResult } from '@dezon/shared';
 import { and, count, eq, ne, sql } from 'drizzle-orm';
 import { ChannelDeleteConflictError, InboxNotFoundError, InboxValidationError } from '../inbox/errors';
 import type { MediaStorage } from '../media/types';
+import { clearChannelErrorEpisode } from './health';
 import type { PipelineLogger } from '../pipeline/types';
 
 export const CHANNEL_DELETE_CONNECTED_MESSAGE = 'Hãy ngắt kết nối kênh trước khi xóa';
@@ -151,6 +152,8 @@ export async function deleteChannel(
       .delete(channelAccounts)
       .where(and(eq(channelAccounts.id, id), ne(channelAccounts.status, 'connected')));
     if (!removed.rowCount) throw new InboxNotFoundError('Không tìm thấy kênh');
+    // Đợt lỗi "Trang mất kết nối" của kênh (nếu có): xóa im lặng — kênh không còn nên không có "kết nối lại".
+    await clearChannelErrorEpisode(tx, id);
 
     const avatarKeys = deletedContacts.map((c) => c.avatarUrl).filter(isStorageKey);
     return {

@@ -1,6 +1,12 @@
 // Đồng bộ một kênh Messenger qua Conversations API (docs/research/messenger-platform.md §13).
 import { channelAccounts, type Db } from '@dezon/db';
 import { eq } from 'drizzle-orm';
+import {
+  markChannelCredentialsInvalid,
+  reportChannelProblem,
+  reportChannelWorking,
+  systemErrorDepsOf,
+} from '../channels/health';
 import { loadResolvedAccount } from '../channels/service';
 import {
   messengerConversationsOf,
@@ -172,6 +178,7 @@ export async function syncMessengerAccount(
     .select({
       type: channelAccounts.type,
       status: channelAccounts.status,
+      displayName: channelAccounts.displayName,
       externalId: channelAccounts.externalId,
       settings: channelAccounts.settings,
     })
@@ -271,6 +278,12 @@ export async function syncMessengerAccount(
           }
         : {}),
     });
+    // Đồng bộ được ⇒ kênh hoạt động (kết thúc đợt "Trang mất kết nối" nếu có; rẻ khi không có đợt).
+    await reportChannelWorking(
+      db,
+      { systemErrors: systemErrorDepsOf(deps), logger: deps.logger },
+      { channelAccountId, channelName: row.displayName },
+    );
     if (truncated) {
       deps.logger.warn(
         { ...log, maxConversations: plan.maxConversations, maxMessages: plan.maxMessages },
@@ -292,11 +305,14 @@ export async function syncMessengerAccount(
       { ...log, err: errorMessage(error), ...(pause ? { pauseMinutes: pause / 60_000 } : {}) },
       'Đồng bộ hội thoại thất bại',
     );
+    const health = { systemErrors: systemErrorDepsOf(deps), logger: deps.logger };
     if (error instanceof PermanentSendError && error.credentialsInvalid) {
-      await db
-        .update(channelAccounts)
-        .set({ status: 'expired', lastError: message })
-        .where(eq(channelAccounts.id, channelAccountId));
+      // Token hỏng ⇒ kênh 'expired' + báo nhóm Lark nhận lỗi (một thẻ mỗi đợt).
+      await markChannelCredentialsInvalid(db, health, { channelAccountId, error: message });
+    } else if (error instanceof PermanentSendError) {
+      // Không thử lại được (thiếu quyền đọc hội thoại…): kênh vẫn 'connected' nhưng không đồng bộ được ⇒ báo lỗi.
+      // Lỗi tạm thời / giới hạn tần suất: chỉ log (tick sau tự thử lại).
+      await reportChannelProblem(db, health, { channelAccountId, error: message });
     }
     await writeSyncState(db, channelAccountId, {
       lastError: message,

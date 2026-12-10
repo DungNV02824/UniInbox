@@ -13,7 +13,13 @@ import { and, eq, ne, sql } from 'drizzle-orm';
 import { DEFAULT_AI_PAUSE_AFTER_AGENT_MIN, pauseAiAfterAgentMessage } from '../ai/agent-pause';
 import type { AccountResolver, InboundEvent } from '../connectors/types';
 import type { InboundJobData } from '../jobs';
-import { downloadAndStoreAttachment, failedAttachment } from './attachment-download';
+import {
+  downloadAndStoreAttachment,
+  failedAttachment,
+  reportAttachmentStored,
+  reportAttachmentStoreFailure,
+  type StorageHealthDeps,
+} from './attachment-download';
 import {
   isAdReplyNoticeText,
   isLikelyAutomatedEcho,
@@ -30,6 +36,12 @@ import { markSentFromEcho } from './outbound';
 import { isOwnSentCopy, recordSentExternalId } from './own-sent';
 import { processDelivery, processRead, ReceiptNotReadyError } from './receipts';
 import type { InboundMessageResult, InboundProcessOptions, PipelineDeps } from './types';
+
+/**
+ * Deps của luồng tin đến: PipelineDeps + `systemErrors` (báo lỗi kho tệp tới nhóm Lark nhận lỗi). Worker truyền cùng
+ * một đối tượng cho webhook và đồng bộ lịch sử.
+ */
+export type InboundPipelineDeps = PipelineDeps & StorageHealthDeps;
 
 export {
   AD_GREETING_ECHO_WINDOW_SEC,
@@ -60,7 +72,11 @@ export function createAccountResolver(db: Db): AccountResolver {
 }
 
 /** Parse webhook bằng connector rồi xử lý từng sự kiện. */
-export async function processInboundJob(db: Db, deps: PipelineDeps, data: InboundJobData): Promise<void> {
+export async function processInboundJob(
+  db: Db,
+  deps: InboundPipelineDeps,
+  data: InboundJobData,
+): Promise<void> {
   const connector = deps.connectors[data.channelType];
   if (!connector) {
     throw new Error(`Chưa cấu hình connector cho kênh "${data.channelType}" trên worker`);
@@ -96,7 +112,7 @@ export async function processInboundJob(db: Db, deps: PipelineDeps, data: Inboun
 /** Upsert contact/identity/conversation, chống trùng, tải media, lưu message, cập nhật hội thoại, phát realtime. */
 export async function processInboundEvent(
   db: Db,
-  deps: PipelineDeps,
+  deps: InboundPipelineDeps,
   event: InboundEvent,
   opts: InboundProcessOptions = {},
 ): Promise<void> {
@@ -130,7 +146,7 @@ const NOT_STORED: InboundMessageResult = { stored: false };
  */
 export async function processInboundMessage(
   db: Db,
-  deps: PipelineDeps,
+  deps: InboundPipelineDeps,
   msg: NormalizedInboundMessage,
   opts: InboundProcessOptions = {},
 ): Promise<InboundMessageResult> {
@@ -197,7 +213,7 @@ interface StoreInboundInput {
 /** Phần lưu của processInboundMessage (sau chống trùng/echo): khách, hội thoại, media, tin, hook chatbot, realtime. */
 async function storeInboundMessage(
   db: Db,
-  deps: PipelineDeps,
+  deps: InboundPipelineDeps,
   msg: NormalizedInboundMessage,
   { source, backfill, log, account }: StoreInboundInput,
   deferred: DeferredTasks,
@@ -211,7 +227,7 @@ async function storeInboundMessage(
   const conversation = await upsertConversation(db, msg, identity, defaults);
 
   // (5) Media rồi mới lưu tin để tin hiện đủ ảnh.
-  const attachments = await downloadAttachments(deps, msg);
+  const attachments = await downloadAttachments(db, deps, msg);
   const isCustomer = msg.direction === 'in';
 
   const saved = await db.transaction(async (tx) => {
@@ -365,20 +381,30 @@ async function upsertConversation(
  * (DTO trả url = null) để nhân viên biết khách có gửi tệp; worker tự tải lại sau (attachment-retry.ts).
  */
 async function downloadAttachments(
-  deps: PipelineDeps,
+  db: Db,
+  deps: InboundPipelineDeps,
   msg: NormalizedInboundMessage,
 ): Promise<MessageAttachment[]> {
-  return Promise.all(
+  let stored = false;
+  let storageFailed = false;
+  const result = await Promise.all(
     msg.attachments.map(async (att): Promise<MessageAttachment> => {
       try {
-        return await downloadAndStoreAttachment(deps, att);
+        const media = await downloadAndStoreAttachment(deps, att);
+        stored = true;
+        return media;
       } catch (error) {
         deps.logger.warn(
           { channelAccountId: msg.channelAccountId, type: att.type, err: errorMessage(error) },
           'Không tải được tệp đính kèm',
         );
+        // Lỗi GHI kho (không phải link nền tảng hỏng) ⇒ báo nhóm Lark nhận lỗi (một thẻ mỗi đợt).
+        if (await reportAttachmentStoreFailure(db, deps, error, 'inbound_attachment')) storageFailed = true;
         return failedAttachment(att);
       }
     }),
   );
+  // Ghi được tệp ⇒ kho hoạt động lại (bỏ qua nếu cùng tin vừa có lỗi kho — tránh báo lỗi rồi báo hết lỗi liền nhau).
+  if (stored && !storageFailed) await reportAttachmentStored(db, deps);
+  return result;
 }

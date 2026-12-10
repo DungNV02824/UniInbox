@@ -1,5 +1,6 @@
 // Thông báo Lark qua Custom Bot webhook (interactive card), ký HMAC nếu có secret.
 import { createHmac } from 'node:crypto';
+import { SYSTEM_ERROR_TITLES } from '@dezon/shared';
 import { LarkNotifyError } from './errors';
 import type { LarkConfig } from './settings';
 
@@ -126,11 +127,14 @@ export function buildHandoffLarkCard(input: HandoffCardInput): LarkCardMessage {
   };
 }
 
-/** Tiêu đề thẻ Lark "AI tạm ngừng" (một thẻ mỗi nhóm Lark cho cả đợt AI lỗi). */
-export const LARK_AI_OUTAGE_TITLE = '⚠️ AI tạm ngừng — bot không trả lời được';
-/** Tiêu đề thẻ Lark "AI hoạt động lại" (một thẻ cho mỗi nhóm đã nhận thẻ "AI tạm ngừng"). */
-export const LARK_AI_RECOVERED_TITLE = '✅ AI hoạt động lại — bot trả lời khách trở lại';
-/** Ghi chú thẻ "AI tạm ngừng": nhóm không nhận thêm thông báo tự động nào cho tới khi AI chạy lại. */
+/**
+ * Tiêu đề thẻ Lark "AI tạm ngừng" (MỘT thẻ cho cả đợt AI lỗi, chỉ gửi NHÓM NHẬN LỖI) — cùng chuỗi với
+ * SYSTEM_ERROR_TITLES.ai_outage.started.
+ */
+export const LARK_AI_OUTAGE_TITLE = SYSTEM_ERROR_TITLES.ai_outage.started;
+/** Tiêu đề thẻ Lark "AI hoạt động lại" (nhóm nhận lỗi) — cùng chuỗi với SYSTEM_ERROR_TITLES.ai_outage.resolved. */
+export const LARK_AI_RECOVERED_TITLE = SYSTEM_ERROR_TITLES.ai_outage.resolved;
+/** Ghi chú thẻ "AI tạm ngừng": các nhóm nghiệp vụ không nhận thêm thông báo tự động nào cho tới khi AI chạy lại. */
 export const LARK_AI_OUTAGE_QUIET_NOTE =
   'Sẽ không báo thêm cho tới khi AI hoạt động lại — kể cả yêu cầu của khách. Trong lúc này vui lòng theo dõi trực tiếp trong hộp thư.';
 /** Độ dài tối đa lý do (lỗi gốc) trên thẻ "AI tạm ngừng". */
@@ -168,7 +172,7 @@ export interface AiOutageCardInput {
 }
 
 /**
- * Thẻ Lark "AI tạm ngừng" — MỘT thẻ cho mỗi nhóm Lark khi AI lỗi phía AI (hết tiền, quá tải…), thay cho thẻ "Cần người"
+ * Thẻ Lark "AI tạm ngừng" — MỘT thẻ cho cả đợt (gửi nhóm nhận lỗi) khi AI lỗi phía AI (hết tiền, quá tải…), thay cho thẻ "Cần người"
  * của từng hội thoại. Không nhắc khách cụ thể nào. Header đỏ thẫm, dòng Lý do + Bắt đầu lúc (lark_md, đã escape), ghi
  * chú hội thoại chuyển "Cần người" và tự trả lại cho bot + LARK_AI_OUTAGE_QUIET_NOTE, nút "Mở hộp thư".
  */
@@ -217,7 +221,7 @@ export interface AiRecoveredCardInput {
 }
 
 /**
- * Thẻ Lark "AI hoạt động lại" — một thẻ cho mỗi nhóm đã nhận thẻ "AI tạm ngừng". Header xanh lá, dòng Tạm ngừng từ /
+ * Thẻ Lark "AI hoạt động lại" — một thẻ khi đợt "AI tạm ngừng" kết thúc (gửi nhóm nhận lỗi). Header xanh lá, dòng Tạm ngừng từ /
  * Hoạt động lại lúc, ghi chú thông báo Lark bình thường trở lại, nút "Mở hộp thư".
  */
 export function buildAiRecoveredLarkCard(input: AiRecoveredCardInput): LarkCardMessage {
@@ -355,6 +359,8 @@ interface LarkResponseBody {
  * `sign` = base64(HMAC-SHA256(key = `${timestamp}\n${secret}`, message = '')) theo tài liệu Lark.
  * HTTP ≠ 2xx, body.code ≠ 0 (hoặc StatusCode ≠ 0), timeout hay lỗi mạng ⇒ LarkNotifyError
  * (tiếng Việt, không chứa secret).
+ * Chỉ GỬI — không tự báo lỗi hệ thống: báo webhook nghiệp vụ hỏng nằm ở notifyConversationLark (lark-groups), còn
+ * notifier lỗi hệ thống gọi thẳng hàm này để nhóm nhận lỗi hỏng không đệ quy.
  */
 export async function notifyLark(
   settings: LarkConfig,

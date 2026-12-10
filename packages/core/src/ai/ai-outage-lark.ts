@@ -1,31 +1,19 @@
-// Một thẻ Lark cho cả đợt "AI tạm ngừng" (hết tiền Gemini, quá tải, hết thời gian chờ…): mỗi nhóm Lark nhận ĐÚNG MỘT thẻ
-// "⚠️ AI tạm ngừng" thay cho thẻ "Cần người" của từng hội thoại; sau đó nhóm không nhận thêm thông báo tự động nào
-// (notifyConversationLark { automatic } bỏ webhook đang có dòng ai_outage_lark:*) cho tới khi AI hoạt động lại — lúc đó
-// job tự trả lại (resumeAiOutageHandoffs) xóa dòng và gửi MỘT thẻ "✅ AI hoạt động lại" cho đúng các nơi đã báo.
-// Chỉ im lặng khi AI ngừng THẬT: lỗi tài khoản (402…) là chắc chắn; lỗi chập chờn (timeout, mạng, 429, 5xx) phải gọi
-// thử AI hỏng tiếp mới tính — một lượt lẻ hỏng (vd. lượt nhiều ảnh hết giờ) không được làm cả nhóm im lặng.
-import { randomUUID } from 'node:crypto';
-import { larkGroups, type Db } from '@dezon/db';
-import { asc } from 'drizzle-orm';
-import {
-  aiOutageTargetKey,
-  claimAiOutageTarget,
-  claimedAiOutageTargets,
-  releaseAiOutageTarget,
-  takeRecoveredAiOutageTargets,
-  type AiOutageLarkClaim,
-  type AiOutageLarkClaimRow,
-} from './ai-outage-claims';
+// Đợt "AI tạm ngừng" (hết tiền Gemini, quá tải, hết thời gian chờ…): cả hệ thống có ĐÚNG MỘT đợt (dòng app_settings
+// `system_error:ai_outage`, system-errors). Bắt đầu đợt ⇒ MỘT thẻ "⚠️ AI tạm ngừng" tới NHÓM NHẬN LỖI (Quản trị → Cài
+// đặt → Lark → "Nhóm nhận thông báo lỗi") — KHÔNG gửi vào nhóm nghiệp vụ nào. Trong lúc đợt còn (isAiOutageActive),
+// mọi thông báo Lark TỰ ĐỘNG tới MỌI nhóm nghiệp vụ bị chặn (notifyConversationLark { automatic }), thay cho thẻ
+// "Cần người" của từng hội thoại. AI hoạt động lại ⇒ job tự trả lại (recoverAiOutageLark) kết thúc đợt ⇒ MỘT thẻ
+// "✅ AI hoạt động lại" tới nhóm nhận lỗi. Nhóm nhận lỗi chưa cấu hình ⇒ chỉ log (đợt vẫn ghi, vẫn chặn thẻ tự động).
+// Chỉ coi là AI ngừng THẬT: lỗi tài khoản (402…) là chắc chắn; lỗi chập chờn (timeout, mạng, 429, 5xx) phải gọi thử AI
+// hỏng tiếp mới tính — một lượt lẻ hỏng (vd. lượt nhiều ảnh hết giờ) không được làm cả hệ thống im lặng.
+// Dòng cũ `ai_outage_lark:*` (trước khi có nhóm nhận lỗi) vẫn tính là đợt đang diễn ra và được xóa khi AI chạy lại.
+import type { Db } from '@dezon/db';
+import { resolveSystemError, reportSystemError, systemErrorDepsFromAi } from '../system-errors/notifier';
+import { getSystemErrorEpisode, isAiOutageActive } from '../system-errors/state';
+import type { SystemErrorReportResult } from '../system-errors/types';
+import { AI_OUTAGE_LARK_MIN_MS, deleteLegacyAiOutageRows, listLegacyAiOutageRows } from './ai-outage-claims';
 import { errorText } from './delivery';
-import { formatVnDateTime } from './handoff-action';
-import {
-  buildAiOutageLarkCard,
-  buildAiRecoveredLarkCard,
-  describeAiOutageReason,
-  notifyLark,
-  type LarkCardMessage,
-} from './lark';
-import { getLarkGroupConfig, getLarkTargets } from './lark-groups';
+import { describeAiOutageReason } from './lark';
 import {
   isAccountLlmOutageErrorText,
   isLlmOutageErrorText,
@@ -34,10 +22,9 @@ import {
 } from './llm';
 import { AI_AUTO_RESUME_PROBE_TIMEOUT_MS, probeLlm } from './llm-probe';
 import type { AiRuntimeDeps } from './runtime';
-import { getLarkConfig, type LarkConfig } from './settings';
 
-type LarkDeps = Pick<AiRuntimeDeps, 'cipher' | 'config' | 'ctx' | 'fetch' | 'larkFallback' | 'logger'>;
-type OutageDeps = LarkDeps & Pick<AiRuntimeDeps, 'llm'>;
+type NotifyDeps = Pick<AiRuntimeDeps, 'cipher' | 'config' | 'ctx' | 'fetch' | 'logger'>;
+type OutageDeps = NotifyDeps & Pick<AiRuntimeDeps, 'llm'>;
 
 /**
  * Kết quả gọi thử xác nhận "AI ngừng thật" được dùng lại chừng này ms (theo client LLM + model): nhiều lượt lỗi cùng lúc
@@ -72,127 +59,66 @@ export async function confirmAiOutage(
   return confirmed;
 }
 
-const inboxUrl = (appUrl: string) => `${appUrl.replace(/\/+$/, '')}/inbox`;
-
-const sendOptions = (deps: LarkDeps) => ({
-  ...(deps.fetch ? { fetch: deps.fetch } : {}),
-  now: deps.ctx.now,
-});
-
 export interface AiOutageLarkResult {
-  /** Số nơi gửi Lark của hội thoại (getLarkTargets). */
-  targets: number;
   /**
-   * false = lỗi chập chờn mà gọi thử AI lại được (một lượt lẻ hỏng, AI không ngừng) ⇒ KHÔNG nhận quyền / không im lặng
-   * nhóm nào; bên gọi báo hội thoại này như thẻ "Cần người" thường (escalateConversation).
+   * false = lỗi chập chờn mà gọi thử AI lại được (một lượt lẻ hỏng, AI không ngừng) ⇒ KHÔNG ghi đợt / không chặn nhóm
+   * nào; bên gọi báo hội thoại này như thẻ "Cần người" thường (escalateConversation).
    */
   confirmed: boolean;
-  /** Số nơi lần này nhận quyền báo (chưa có dòng) / gửi thẻ thành công. */
-  claimed: number;
-  notified: number;
+  /**
+   * Kết quả reportSystemError (chỉ khi confirmed): 'started' = lượt này mở đợt (đã thử gửi thẻ "AI tạm ngừng" tới nhóm
+   * nhận lỗi; `notified` = gửi được); 'active' = đợt đã có (chỉ ghi thêm model); 'failed' = lỗi DB (đã log).
+   */
+  status?: SystemErrorReportResult['status'];
+  notified: boolean;
 }
 
 /**
- * Lượt chuyển người vì LỖI PHÍA AI: getLarkTargets theo bot. Có nơi CHƯA báo ⇒ confirmAiOutage (lỗi chập chờn phải gọi
- * thử hỏng tiếp) — không xác nhận ⇒ confirmed false, không đụng trạng thái. Xác nhận (hoặc mọi nơi đã báo) ⇒ với mỗi nơi
- * claimAiOutageTarget(aiOutageTargetKey(webhook)); nhận được ⇒ gửi thẻ buildAiOutageLarkCard (lý do rút gọn từ
- * `summary`, giờ bắt đầu, nút mở hộp thư); nơi đã báo ⇒ không gửi gì (chỉ ghi thêm model). Gửi thẻ lỗi ⇒ gỡ đúng dòng
- * vừa nhận (lần lỗi AI sau thử báo lại) + log warn. Lỗi DB / cấu hình ⇒ ném (bên gọi bắt — xem notifyAiOutageLarkSafe).
+ * Lượt chuyển người vì LỖI PHÍA AI. Chưa có đợt (isAiOutageActive false) ⇒ confirmAiOutage (lỗi chập chờn phải gọi thử
+ * hỏng tiếp) — không xác nhận ⇒ confirmed false, không đụng trạng thái. Đã có đợt (kể cả chỉ dòng cũ) hoặc xác nhận ⇒
+ * reportSystemError({ kind: 'ai_outage', reason: describeAiOutageReason(summary), model }): đúng MỘT bên mở đợt và gửi
+ * thẻ "AI tạm ngừng" tới nhóm nhận lỗi; bên đến sau chỉ ghi thêm model (phải gọi thử được hết mới kết thúc đợt).
+ * Lỗi DB khi đọc trạng thái ⇒ ném (bên gọi bắt — xem notifyAiOutageLarkSafe); reportSystemError không bao giờ ném.
  */
 export async function notifyAiOutageLark(
   db: Db,
   deps: OutageDeps,
-  input: { conversationId: string; chatbotId: string | null; summary: string; model: string },
+  input: { conversationId: string; summary: string; model: string },
 ): Promise<AiOutageLarkResult> {
-  const targets = await getLarkTargets(
-    db,
-    deps.cipher,
-    { chatbotId: input.chatbotId },
-    deps.larkFallback ?? undefined,
-    deps.logger,
-  );
-  const result: AiOutageLarkResult = { targets: targets.length, confirmed: true, claimed: 0, notified: 0 };
-  if (targets.length === 0) return result;
-  const keyed = targets.map((target) => ({ target, targetKey: aiOutageTargetKey(target.webhookUrl) }));
-  const already = await claimedAiOutageTargets(
-    db,
-    keyed.map((k) => k.targetKey),
-  );
-  if (keyed.some((k) => !already.has(k.targetKey)) && !(await confirmAiOutage(deps, input))) {
-    result.confirmed = false;
+  if (!(await isAiOutageActive(db)) && !(await confirmAiOutage(deps, input))) {
     deps.logger.info(
       { conversationId: input.conversationId, model: input.model, reason: 'ai_outage_unconfirmed' },
-      'Lỗi AI lẻ (gọi thử AI vẫn được) ⇒ không báo "AI tạm ngừng", không im lặng nhóm Lark',
+      'Lỗi AI lẻ (gọi thử AI vẫn được) ⇒ không báo "AI tạm ngừng", không chặn thông báo Lark',
     );
-    return result;
+    return { confirmed: false, notified: false };
   }
-  const now = deps.ctx.now();
-  const reason = describeAiOutageReason(input.summary);
-  const card = buildAiOutageLarkCard({
-    reason,
-    since: formatVnDateTime(now),
-    inboxUrl: inboxUrl(deps.config.appUrl),
+  const out = await reportSystemError(db, systemErrorDepsFromAi(deps), {
+    kind: 'ai_outage',
+    reason: describeAiOutageReason(input.summary),
+    model: input.model,
   });
-  await Promise.all(
-    keyed.map(async ({ target, targetKey }) => {
-      const claim: AiOutageLarkClaim = {
-        larkGroupId: target.larkGroupId,
-        since: now.toISOString(),
-        reason,
-        models: [input.model],
-        claimId: randomUUID(),
-      };
-      if (!(await claimAiOutageTarget(db, targetKey, claim))) {
-        deps.logger.info(
-          {
-            conversationId: input.conversationId,
-            larkGroupId: target.larkGroupId,
-            targetKey,
-            reason: 'ai_outage',
-          },
-          'Bỏ qua thẻ Lark lỗi AI: nhóm đã nhận thẻ "AI tạm ngừng"',
-        );
-        return;
-      }
-      result.claimed += 1;
-      try {
-        await notifyLark(target, card, sendOptions(deps));
-        result.notified += 1;
-        deps.logger.info(
-          {
-            conversationId: input.conversationId,
-            larkGroupId: target.larkGroupId,
-            targetKey,
-            model: input.model,
-          },
-          'Đã báo Lark "AI tạm ngừng" (một lần cho nhóm)',
-        );
-      } catch (error) {
-        // Chưa báo được ⇒ thôi giữ chỗ: lần lỗi AI sau thử báo lại (không im lặng mà nhóm chưa hề biết).
-        await releaseAiOutageTarget(db, targetKey, claim.claimId).catch((releaseError: unknown) => {
-          deps.logger.warn(
-            { larkGroupId: target.larkGroupId, targetKey, err: errorText(releaseError) },
-            'Không gỡ được trạng thái "đã báo AI tạm ngừng" sau khi gửi Lark lỗi',
-          );
-        });
-        deps.logger.warn(
-          { conversationId: input.conversationId, larkGroupId: target.larkGroupId, err: errorText(error) },
-          'Không gửi được thẻ Lark "AI tạm ngừng"',
-        );
-      }
-    }),
-  );
-  return result;
+  if (out.status === 'started') {
+    deps.logger.info(
+      {
+        conversationId: input.conversationId,
+        model: input.model,
+        notified: out.notified,
+        reason: 'ai_outage',
+      },
+      'Bắt đầu đợt "AI tạm ngừng" (báo nhóm nhận lỗi; chặn thông báo Lark tự động tới các nhóm nghiệp vụ)',
+    );
+  }
+  return { confirmed: true, status: out.status, notified: out.notified };
 }
 
 /**
  * notifyAiOutageLark nhưng KHÔNG BAO GIỜ ném (lỗi chỉ log warn — không làm hỏng chuyển người). Trả `confirmed` (false =
- * lỗi lẻ, AI vẫn chạy ⇒ bên gọi báo thẻ thường); lỗi DB / cấu hình ⇒ true (không gửi thêm thẻ — giữ hành vi im lặng).
+ * lỗi lẻ, AI vẫn chạy ⇒ bên gọi báo thẻ thường); lỗi DB ⇒ true (không gửi thẻ riêng cho hội thoại).
  */
 export async function notifyAiOutageLarkSafe(
   db: Db,
   deps: OutageDeps,
-  input: { conversationId: string; chatbotId: string | null; summary: string; model: string },
+  input: { conversationId: string; summary: string; model: string },
 ): Promise<{ confirmed: boolean }> {
   try {
     const out = await notifyAiOutageLark(db, deps, input);
@@ -200,103 +126,55 @@ export async function notifyAiOutageLarkSafe(
   } catch (error) {
     deps.logger.warn(
       { conversationId: input.conversationId, err: errorText(error) },
-      'Không báo được Lark "AI tạm ngừng"',
+      'Không ghi được đợt "AI tạm ngừng"',
     );
     return { confirmed: true };
   }
 }
 
-/** Cấu hình của một nhóm (null = nhóm chung); không còn / không đọc được ⇒ null. */
-async function readLarkConfig(
-  db: Db,
-  deps: LarkDeps,
-  larkGroupId: string | null,
-): Promise<LarkConfig | null> {
-  try {
-    if (larkGroupId === null) return await getLarkConfig(db, deps.cipher, deps.larkFallback ?? undefined);
-    return await getLarkGroupConfig(db, deps.cipher, larkGroupId);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Cấu hình gửi của một nơi đã báo (đọc lại lúc gửi — dòng không lưu webhook/secret): nhóm gợi ý (`larkGroupId`) nếu
- * webhook của nó vẫn băm ra đúng targetKey; không (nhóm bị xóa / đổi webhook) ⇒ tìm nhóm khác hoặc nhóm chung có
- * webhook khớp. null = không còn nơi nào dùng webhook đó.
- */
-async function resolveClaimTarget(
-  db: Db,
-  deps: LarkDeps,
-  row: AiOutageLarkClaimRow,
-): Promise<LarkConfig | null> {
-  const matches = (config: LarkConfig | null): config is LarkConfig =>
-    config !== null && aiOutageTargetKey(config.webhookUrl) === row.targetKey;
-  const hinted = await readLarkConfig(db, deps, row.larkGroupId);
-  if (matches(hinted)) return hinted;
-  const groups = await db
-    .select({ id: larkGroups.id })
-    .from(larkGroups)
-    .orderBy(asc(larkGroups.name), asc(larkGroups.createdAt));
-  for (const candidate of [...groups.map((g) => g.id), null]) {
-    if (candidate === row.larkGroupId) continue;
-    const config = await readLarkConfig(db, deps, candidate);
-    if (matches(config)) return config;
-  }
-  return null;
-}
-
 export interface AiOutageRecoveryResult {
-  /** Số nhóm hết trạng thái "đã báo AI tạm ngừng" / đã gửi thẻ "AI hoạt động lại" thành công. */
-  cleared: number;
-  notified: number;
+  /** true = lượt này kết thúc đợt (xóa dòng `system_error:ai_outage` và/hoặc dòng cũ; thẻ "AI hoạt động lại" đã thử gửi). */
+  cleared: boolean;
 }
 
 /**
- * AI đã gọi thử được `okModels` ⇒ takeRecoveredAiOutageTargets (xóa nguyên tử các nhóm mà mọi model lỗi đã chạy lại;
- * trừ `manual`, đợt tạm ngừng phải dài ít nhất AI_OUTAGE_LARK_MIN_MS) rồi gửi MỘT thẻ buildAiRecoveredLarkCard cho
- * từng nơi đó (resolveClaimTarget: đọc lại cấu hình, webhook phải khớp targetKey; không còn nơi nào dùng ⇒ bỏ qua).
- * Lỗi gửi chỉ log warn (không báo lại).
+ * AI đã gọi thử được `okModels` ⇒ kết thúc đợt nếu MỌI model đã lỗi trong đợt nằm trong `okModels` và (trừ `manual`)
+ * đợt đã kéo dài ít nhất AI_OUTAGE_LARK_MIN_MS:
+ * - dòng cũ `ai_outage_lark:*` phải thỏa điều kiện trên (kiểm ở đây) — không ⇒ chưa kết thúc gì;
+ * - resolveSystemError({ okModels, minAgeMs }) xóa NGUYÊN TỬ dòng `system_error:ai_outage` cùng mọi dòng cũ (DELETE …
+ *   RETURNING) ⇒ đúng một bên gửi MỘT thẻ "AI hoạt động lại" tới nhóm nhận lỗi (khi đợt từng gửi được thẻ "tạm ngừng",
+ *   hoặc chỉ còn dòng cũ — `always`).
+ * Lỗi DB ⇒ ném (bên gọi — job tự trả lại — bắt và log); resolveSystemError không bao giờ ném.
  */
 export async function recoverAiOutageLark(
   db: Db,
-  deps: LarkDeps,
+  deps: NotifyDeps,
   input: { okModels: readonly string[]; manual?: boolean },
 ): Promise<AiOutageRecoveryResult> {
-  const now = deps.ctx.now();
-  const rows = await takeRecoveredAiOutageTargets(db, {
-    okModels: input.okModels,
-    now,
-    manual: input.manual === true,
-  });
-  const result: AiOutageRecoveryResult = { cleared: rows.length, notified: 0 };
-  await Promise.all(
-    rows.map(async (row) => {
-      try {
-        const target = await resolveClaimTarget(db, deps, row);
-        if (!target) {
-          deps.logger.info(
-            { larkGroupId: row.larkGroupId, targetKey: row.targetKey },
-            'AI hoạt động lại: không còn nhóm Lark nào dùng webhook đã báo',
-          );
-          return;
-        }
-        const since = Date.parse(row.since);
-        const card: LarkCardMessage = buildAiRecoveredLarkCard({
-          since: Number.isFinite(since) ? formatVnDateTime(new Date(since)) : '—',
-          at: formatVnDateTime(now),
-          inboxUrl: inboxUrl(deps.config.appUrl),
-        });
-        await notifyLark(target, card, sendOptions(deps));
-        result.notified += 1;
-        deps.logger.info({ larkGroupId: row.larkGroupId }, 'Đã báo Lark "AI hoạt động lại"');
-      } catch (error) {
-        deps.logger.warn(
-          { larkGroupId: row.larkGroupId, err: errorText(error) },
-          'Không gửi được thẻ Lark "AI hoạt động lại"',
-        );
-      }
-    }),
+  const manual = input.manual === true;
+  const minAgeMs = manual ? 0 : AI_OUTAGE_LARK_MIN_MS;
+  const cutoff = deps.ctx.now().getTime() - minAgeMs;
+  const ok = new Set(input.okModels);
+  const legacy = await listLegacyAiOutageRows(db);
+  const legacyReady = legacy.every(
+    (row) => row.models.every((m) => ok.has(m)) && (manual || row.since.getTime() <= cutoff),
   );
-  return result;
+  if (!legacyReady) return { cleared: false };
+  const sdeps = systemErrorDepsFromAi(deps);
+  const resolution = { kind: 'ai_outage', okModels: [...ok], minAgeMs } as const;
+
+  const hasEpisode = Boolean(await getSystemErrorEpisode(db, { kind: 'ai_outage' }));
+  if (!hasEpisode && legacy.length === 0) return { cleared: false };
+  // Một DELETE … RETURNING (dòng mới + dòng cũ, cùng điều kiện) ⇒ đúng một bên gửi thẻ. Chỉ còn dòng cũ ⇒ `always`
+  // (nhóm nghiệp vụ đã nhận thẻ "tạm ngừng" cũ ⇒ nhóm nhận lỗi vẫn được báo khi AI chạy lại).
+  const cleared = await resolveSystemError(db, sdeps, resolution, hasEpisode ? undefined : { always: true });
+  if (!cleared) return { cleared: false };
+  // Dòng cũ đã thỏa điều kiện (kiểm ở trên) nên resolveSystemError đã xóa; xóa lại cho chắc — đợt đã báo kết thúc thì
+  // không được còn dòng nào chặn thông báo Lark tự động.
+  if (legacy.length > 0) await deleteLegacyAiOutageRows(db);
+  deps.logger.info(
+    { manual, ...(legacy.length > 0 ? { legacyRows: legacy.length } : {}) },
+    'Kết thúc đợt "AI tạm ngừng" (báo nhóm nhận lỗi)',
+  );
+  return { cleared: true };
 }

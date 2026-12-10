@@ -14,6 +14,8 @@ import {
 } from '../src/pipeline/attachment-retry';
 import type { PipelineDeps } from '../src/pipeline/types';
 import type { RealtimePublisher } from '../src/realtime';
+import { reportStorageFailure, reportStorageOk } from '../src/system-errors/adapters';
+import type { SystemErrorDeps } from '../src/system-errors/types';
 import { createMemoryStorage, type MemoryStorage } from './helpers/memory-storage';
 import {
   addMessage,
@@ -23,6 +25,13 @@ import {
   startTestDb,
   type TestDb,
 } from './inbox-fixtures';
+
+// Bộ chuyển báo lỗi kho (system-errors) giả: kiểm nơi gọi (luồng nhận, tải lại) báo đúng lúc, đúng lỗi gốc.
+vi.mock('../src/system-errors/adapters', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/system-errors/adapters')>()),
+  reportStorageFailure: vi.fn(async () => true),
+  reportStorageOk: vi.fn(async () => undefined),
+}));
 
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
@@ -116,6 +125,8 @@ beforeEach(async () => {
   const publisher: RealtimePublisher = {
     emit: (rooms, event, payload) => published.push({ rooms, event, payload }),
   };
+  vi.mocked(reportStorageFailure).mockClear();
+  vi.mocked(reportStorageOk).mockClear();
   deps = {
     storage,
     publisher,
@@ -610,4 +621,131 @@ describe('luồng nhận + đồng bộ lưu tệp hỏng ⇒ tự tải lại',
       expect(published.map((p) => p.event)).toEqual(['message.updated']);
     },
   );
+});
+
+describe('báo lỗi kho tệp tới nhóm Lark nhận lỗi (systemErrors)', () => {
+  const systemErrors = { appUrl: 'https://app.test' } as SystemErrorDeps;
+  const s3Error = () =>
+    Object.assign(new Error('No writable volumes'), {
+      name: 'InternalError',
+      $fault: 'server',
+      $metadata: { httpStatusCode: 500 },
+    });
+  const brokenStorage = (error: Error): MemoryStorage => ({
+    ...storage,
+    put: async () => {
+      throw error;
+    },
+  });
+  const inboundDeps = (overrides: Partial<PipelineDeps> = {}) => ({
+    ...deps,
+    connectors: {},
+    cipher: {
+      encryptJson: (v: unknown) => JSON.stringify(v),
+      decryptJson: <T>(s: string) => JSON.parse(s) as T,
+    },
+    ownAppIds: {},
+    systemErrors,
+    ...overrides,
+  });
+  const inbound = (urls: string[]) => ({
+    channelAccountId: channel.id,
+    channelType: 'messenger' as const,
+    externalUserId: 'psid-storage',
+    externalMessageId: `m_storage_${Date.now()}_${Math.random()}`,
+    direction: 'in' as const,
+    senderType: 'customer' as const,
+    attachments: urls.map((url) => ({ url, type: 'image' as const })),
+    sentAt: new Date(Date.now() - MINUTE),
+    raw: {},
+  });
+
+  it('tải lại: kho lỗi ⇒ báo lỗi gốc (nguồn attachment_retry), chưa báo hồi phục; kho lành ⇒ báo hồi phục', async () => {
+    const now = new Date();
+    await failedMessage([failed(OK_URL)]);
+    const cause = s3Error();
+
+    await retryFailedAttachments(db, { ...deps, systemErrors, storage: brokenStorage(cause) }, { now });
+
+    expect(reportStorageFailure).toHaveBeenCalledTimes(1);
+    expect(reportStorageFailure).toHaveBeenCalledWith(db, systemErrors, {
+      error: cause,
+      source: 'attachment_retry',
+    });
+    expect(reportStorageOk).not.toHaveBeenCalled();
+
+    const later = new Date(now.getTime() + 2 * MINUTE);
+    expect(await retryFailedAttachments(db, { ...deps, systemErrors }, { now: later })).toMatchObject({
+      repaired: 1,
+    });
+    expect(reportStorageOk).toHaveBeenCalledTimes(1);
+    expect(reportStorageOk).toHaveBeenCalledWith(db, systemErrors);
+    expect(reportStorageFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('tải lại: kho treo quá hạn ⇒ báo lỗi kho với lỗi gốc ETIMEDOUT', async () => {
+    await failedMessage([failed(OK_URL)]);
+    const hung: MemoryStorage = { ...storage, put: () => new Promise<void>(() => undefined) };
+
+    await retryFailedAttachments(db, { ...deps, systemErrors, storage: hung }, { storeTimeoutMs: 50 });
+
+    expect(reportStorageFailure).toHaveBeenCalledWith(db, systemErrors, {
+      error: expect.objectContaining({ code: 'ETIMEDOUT' }),
+      source: 'attachment_retry',
+    });
+  });
+
+  it('tải lại: CDN lỗi (không phải kho) ⇒ không báo gì', async () => {
+    await failedMessage([failed(DOWN_URL), failed(GONE_URL)]);
+
+    expect(await retryFailedAttachments(db, { ...deps, systemErrors })).toMatchObject({
+      failed: 1,
+      exhausted: 1,
+    });
+
+    expect(reportStorageFailure).not.toHaveBeenCalled();
+    expect(reportStorageOk).not.toHaveBeenCalled();
+  });
+
+  it('không cài systemErrors ⇒ không báo (giữ hành vi cũ)', async () => {
+    await failedMessage([failed(OK_URL)]);
+    await retryFailedAttachments(db, { ...deps, storage: brokenStorage(s3Error()) });
+    await retryFailedAttachments(db, deps, { now: new Date(Date.now() + 5 * MINUTE) });
+    expect(reportStorageFailure).not.toHaveBeenCalled();
+    expect(reportStorageOk).not.toHaveBeenCalled();
+  });
+
+  it('luồng nhận: kho lỗi ⇒ báo lỗi gốc (nguồn inbound_attachment); kho lành ⇒ báo hồi phục', async () => {
+    const cause = s3Error();
+    await processInboundMessage(db, inboundDeps({ storage: brokenStorage(cause) }), inbound([OK_URL]));
+    expect(reportStorageFailure).toHaveBeenCalledTimes(1);
+    expect(reportStorageFailure).toHaveBeenCalledWith(db, systemErrors, {
+      error: cause,
+      source: 'inbound_attachment',
+    });
+    expect(reportStorageOk).not.toHaveBeenCalled();
+
+    await processInboundMessage(db, inboundDeps(), inbound([OK_URL, OK2_URL]));
+    // Một tin nhiều tệp ⇒ một lần báo hồi phục.
+    expect(reportStorageOk).toHaveBeenCalledTimes(1);
+    expect(reportStorageFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('luồng nhận: CDN lỗi ⇒ không báo; cùng tin vừa lỗi kho vừa ghi được ⇒ không báo hồi phục liền sau', async () => {
+    await processInboundMessage(db, inboundDeps(), inbound([DOWN_URL]));
+    expect(reportStorageFailure).not.toHaveBeenCalled();
+    expect(reportStorageOk).not.toHaveBeenCalled();
+
+    let calls = 0;
+    const flaky: MemoryStorage = {
+      ...storage,
+      put: async (...args) => {
+        if (calls++ === 0) throw s3Error();
+        return storage.put(...args);
+      },
+    };
+    await processInboundMessage(db, inboundDeps({ storage: flaky }), inbound([OK_URL, OK2_URL]));
+    expect(reportStorageFailure).toHaveBeenCalledTimes(1);
+    expect(reportStorageOk).not.toHaveBeenCalled();
+  });
 });

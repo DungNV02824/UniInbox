@@ -7,7 +7,9 @@ import {
   DEFAULT_BUSINESS_HOURS,
   type AiSettings,
   type BusinessHours,
+  type LarkErrorSettingsDto,
   type LarkSettingsDto,
+  type UpdateLarkErrorSettingsRequest,
   type UpdateLarkSettingsRequest,
 } from '@dezon/shared';
 import { eq } from 'drizzle-orm';
@@ -18,6 +20,8 @@ export const SETTING_KEYS = {
   businessHours: 'business_hours',
   lark: 'lark',
   ai: 'ai',
+  /** Nhóm Lark nhận thông báo LỖI HỆ THỐNG (cùng dạng StoredLarkSettings). Không có fallback env. */
+  larkErrors: 'lark_errors',
 } as const;
 type SettingKey = (typeof SETTING_KEYS)[keyof typeof SETTING_KEYS];
 
@@ -147,7 +151,11 @@ export async function getLarkConfig(
     if (!url) return null;
     return { webhookUrl: url, secret: fallback?.secret?.trim() || null };
   }
-  const stored = parseStoredLark(raw);
+  return decodeStoredLark(parseStoredLark(raw), cipher);
+}
+
+/** Giải mã StoredLarkSettings ⇒ LarkConfig; không có webhookUrl ⇒ null. Giải mã secret lỗi ⇒ secret null. */
+function decodeStoredLark(stored: StoredLarkSettings | null, cipher: CredentialsCipher): LarkConfig | null {
   if (!stored?.webhookUrl) return null;
   let secret: string | null = null;
   if (stored.secretEnc) {
@@ -159,6 +167,48 @@ export async function getLarkConfig(
     }
   }
   return { webhookUrl: stored.webhookUrl, secret };
+}
+
+// ---------- Nhóm nhận thông báo lỗi (app_settings 'lark_errors') ----------
+
+/** { webhookUrl, hasSecret } của nhóm nhận lỗi — thiếu dòng ⇒ { webhookUrl: null, hasSecret: false }. */
+export async function getLarkErrorSettings(db: Db): Promise<LarkErrorSettingsDto> {
+  const stored = parseStoredLark(await readSetting(db, SETTING_KEYS.larkErrors));
+  return { webhookUrl: stored?.webhookUrl ?? null, hasSecret: Boolean(stored?.secretEnc) };
+}
+
+/**
+ * Upsert nhóm nhận lỗi. secret: undefined ⇒ giữ secretEnc cũ; null hoặc '' ⇒ xóa; chuỗi ⇒ cipher.encryptJson(secret).
+ * Audit 'settings.lark_errors' (chỉ ghi có/không webhook và hasSecret, KHÔNG ghi secret).
+ */
+export async function putLarkErrorSettings(
+  db: Db,
+  actorUserId: string,
+  input: UpdateLarkErrorSettingsRequest,
+  cipher: CredentialsCipher,
+): Promise<LarkErrorSettingsDto> {
+  return db.transaction(async (tx) => {
+    const current = parseStoredLark(await readSetting(tx, SETTING_KEYS.larkErrors));
+    let secretEnc: string | null;
+    if (input.secret === undefined) secretEnc = current?.secretEnc ?? null;
+    else if (input.secret === null || input.secret.trim() === '') secretEnc = null;
+    else secretEnc = cipher.encryptJson(input.secret.trim());
+    const value: StoredLarkSettings = { webhookUrl: input.webhookUrl || null, secretEnc };
+    await writeSetting(tx, SETTING_KEYS.larkErrors, value, actorUserId, {
+      hasWebhookUrl: Boolean(value.webhookUrl),
+      hasSecret: Boolean(secretEnc),
+      secretChanged: input.secret !== undefined,
+    });
+    return { webhookUrl: value.webhookUrl, hasSecret: Boolean(secretEnc) };
+  });
+}
+
+/**
+ * Cấu hình đã giải mã của nhóm nhận lỗi; null nếu chưa cấu hình (⇒ lỗi chỉ ghi log). KHÔNG fallback env và KHÔNG
+ * fallback sang nhóm nghiệp vụ.
+ */
+export async function getLarkErrorConfig(db: Db, cipher: CredentialsCipher): Promise<LarkConfig | null> {
+  return decodeStoredLark(parseStoredLark(await readSetting(db, SETTING_KEYS.larkErrors)), cipher);
 }
 
 /** Thiếu dòng (hoặc giá trị sai) ⇒ DEFAULT_AI_SETTINGS ({ enabled: true }). */

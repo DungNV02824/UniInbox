@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { SYSTEM_ERROR_TITLES } from '@dezon/shared';
 import { describe, expect, it } from 'vitest';
 import { LarkNotifyError } from './errors';
 import { formatVnDateTime } from './handoff-action';
@@ -278,6 +279,11 @@ describe('buildAiOutageLarkCard / buildAiRecoveredLarkCard', () => {
     expect(json).toContain('**Hoạt động lại lúc:**\\n15:10 10/11/2026');
     expect(json).toContain('https://inbox.dezon.vn/inbox');
   });
+
+  it('tiêu đề trùng SYSTEM_ERROR_TITLES.ai_outage (thẻ gửi nhóm nhận lỗi)', () => {
+    expect(LARK_AI_OUTAGE_TITLE).toBe(SYSTEM_ERROR_TITLES.ai_outage.started);
+    expect(LARK_AI_RECOVERED_TITLE).toBe(SYSTEM_ERROR_TITLES.ai_outage.resolved);
+  });
 });
 
 describe('formatVnDateTime', () => {
@@ -332,6 +338,21 @@ describe('notifyLark', () => {
     expect(err).toBeInstanceOf(LarkNotifyError);
     expect((err as Error).message).toContain('19021');
     expect((err as Error).message).not.toContain('bi-mat');
+  });
+
+  it('webhook hết hạn (Lark 19001) ⇒ LarkNotifyError có mã + thông điệp (dùng cho thẻ báo nhóm nhận lỗi)', async () => {
+    const { f } = fakeFetch(200, {
+      code: 19001,
+      msg: 'param invalid: incoming webhook access token invalid',
+    });
+    const err = await notifyLark({ webhookUrl: 'https://x.test/hook/bi-mat-hook', secret: null }, card, {
+      fetch: f,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(LarkNotifyError);
+    expect((err as Error).message).toBe(
+      'Lark từ chối tin (mã 19001): param invalid: incoming webhook access token invalid',
+    );
+    expect((err as Error).message).not.toContain('bi-mat-hook');
   });
 
   it('HTTP lỗi ⇒ LarkNotifyError', async () => {

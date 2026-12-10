@@ -24,3 +24,4 @@ export * from './pipeline/outbound';
 export * from './pipeline/attachment-retry';
 export * from './sync';
 export * from './ai';
+export * from './system-errors';

@@ -1,14 +1,27 @@
 // Phân loại lỗi tải lại tệp (vĩnh viễn / tạm thời / lỗi kho) và hạn ghi kho — không cần Postgres.
-import { describe, expect, it, vi } from 'vitest';
+import type { Db } from '@dezon/db';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createMemoryStorage } from '../../test/helpers/memory-storage';
 import { DownloadError, downloadToBuffer } from '../media/download';
+import { isStorageBackendError, reportStorageFailure, reportStorageOk } from '../system-errors/adapters';
+import type { SystemErrorDeps } from '../system-errors/types';
 import {
   AttachmentStoreError,
   downloadAndStoreAttachment,
   isPermanentAttachmentError,
+  reportAttachmentStored,
+  reportAttachmentStoreFailure,
+  storageFailureCause,
 } from './attachment-download';
 import { safeErrorMessage } from './helpers';
 import { DrizzleQueryError } from 'drizzle-orm';
+
+// Bộ chuyển báo lỗi kho (system-errors) giả: kiểm nơi gọi truyền đúng lỗi gốc / nguồn. isStorageBackendError giữ thật.
+vi.mock('../system-errors/adapters', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../system-errors/adapters')>()),
+  reportStorageFailure: vi.fn(async () => true),
+  reportStorageOk: vi.fn(async () => undefined),
+}));
 
 const URL_WITH_TOKEN = 'https://scontent.xx.fbcdn.net/v/t1/abc.jpg?oh=SECRET&oe=1234';
 
@@ -123,6 +136,11 @@ describe('downloadAndStoreAttachment — ghi kho', () => {
     expect(error).toBeInstanceOf(AttachmentStoreError);
     expect((error as Error).message).toMatch(/quá thời gian/);
     expect(signal?.aborted).toBe(true);
+    // Kho treo cũng là lỗi kho: lỗi gốc ETIMEDOUT để phân loại như lỗi mạng tới kho.
+    expect(storageFailureCause(error as AttachmentStoreError)).toMatchObject({
+      name: 'TimeoutError',
+      code: 'ETIMEDOUT',
+    });
   });
 
   it('ghi bình thường: truyền signal, lưu prefix media', async () => {
@@ -135,6 +153,78 @@ describe('downloadAndStoreAttachment — ghi kho', () => {
     expect(stored.storage_key).toMatch(/^media\//);
     expect(storage.objects.has(stored.storage_key)).toBe(true);
     expect(put.mock.calls[0]![3]?.signal).toBeInstanceOf(AbortSignal);
+  });
+});
+
+describe('báo lỗi kho tệp tới nhóm Lark nhận lỗi', () => {
+  const db = {} as Db;
+  const systemErrors = { appUrl: 'https://app.test' } as SystemErrorDeps;
+  const s3Error = () =>
+    Object.assign(new Error('No writable volumes'), {
+      name: 'InternalError',
+      $fault: 'server',
+      $metadata: { httpStatusCode: 500 },
+    });
+
+  beforeEach(() => {
+    vi.mocked(reportStorageFailure).mockClear();
+    vi.mocked(reportStorageOk).mockClear();
+  });
+
+  it('lỗi GHI kho ⇒ báo lỗi gốc (cause) kèm nguồn', async () => {
+    const cause = s3Error();
+    const error = new AttachmentStoreError('Lưu tệp vào kho thất bại: No writable volumes', { cause });
+    expect(await reportAttachmentStoreFailure(db, { systemErrors }, error, 'inbound_attachment')).toBe(true);
+    expect(reportStorageFailure).toHaveBeenCalledWith(db, systemErrors, {
+      error: cause,
+      source: 'inbound_attachment',
+    });
+  });
+
+  it('lỗi tải từ nền tảng / lỗi lạ ⇒ không báo (không phải lỗi kho)', async () => {
+    for (const error of [
+      new DownloadError('Tải tệp thất bại: HTTP 503', 'http', 503),
+      new Error('sharp: unsupported image format'),
+    ]) {
+      expect(await reportAttachmentStoreFailure(db, { systemErrors }, error, 'attachment_retry')).toBe(false);
+    }
+    expect(reportStorageFailure).not.toHaveBeenCalled();
+  });
+
+  it('chưa cài systemErrors ⇒ không báo gì (chỉ log như cũ)', async () => {
+    const error = new AttachmentStoreError('kho hỏng', { cause: s3Error() });
+    expect(await reportAttachmentStoreFailure(db, {}, error, 'inbound_attachment')).toBe(false);
+    await reportAttachmentStored(db, {});
+    expect(reportStorageFailure).not.toHaveBeenCalled();
+    expect(reportStorageOk).not.toHaveBeenCalled();
+  });
+
+  it('ghi được ⇒ reportStorageOk; notifier lỗi bất ngờ không lọt ra bên gọi', async () => {
+    await reportAttachmentStored(db, { systemErrors });
+    expect(reportStorageOk).toHaveBeenCalledWith(db, systemErrors);
+
+    vi.mocked(reportStorageOk).mockRejectedValueOnce(new Error('db down'));
+    await expect(reportAttachmentStored(db, { systemErrors })).resolves.toBeUndefined();
+    vi.mocked(reportStorageFailure).mockRejectedValueOnce(new Error('db down'));
+    const error = new AttachmentStoreError('kho hỏng', { cause: s3Error() });
+    expect(await reportAttachmentStoreFailure(db, { systemErrors }, error, 'attachment_retry')).toBe(false);
+  });
+
+  // Phân loại thật (system-errors/adapters) với lỗi gốc mà luồng tệp truyền vào — chạy khi bộ phân loại đã cài.
+  const classifierReady = isStorageBackendError(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
+  it.runIf(classifierReady)('lỗi gốc truyền đi được phân loại đúng là lỗi kho / không phải', () => {
+    const timeout = new AttachmentStoreError('quá thời gian', {
+      cause: Object.assign(new Error('quá thời gian'), { name: 'TimeoutError', code: 'ETIMEDOUT' }),
+    });
+    expect(isStorageBackendError(storageFailureCause(timeout))).toBe(true);
+    expect(isStorageBackendError(s3Error())).toBe(true);
+    const badRequest = Object.assign(new Error('EntityTooLarge'), {
+      name: 'EntityTooLarge',
+      $fault: 'client',
+      $metadata: { httpStatusCode: 400 },
+    });
+    expect(isStorageBackendError(badRequest)).toBe(false);
+    expect(isStorageBackendError(new DownloadError('Tải tệp thất bại: HTTP 503', 'http', 503))).toBe(false);
   });
 });
 

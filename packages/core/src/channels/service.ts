@@ -140,7 +140,8 @@ export interface ConnectMessengerPageOptions {
 /**
  * Kết nối (hoặc kết nối lại) một Fanpage: xác minh token qua graph.getPage, subscribeApp,
  * upsert channel_accounts (type messenger, external_id = page id, credentials mã hóa,
- * status connected, last_error null, settings.connectedBy/pictureUrl). Ghi audit_logs.
+ * status connected, last_error null, settings.connectedBy/pictureUrl). Ghi audit_logs. Không tự báo "Trang đã kết
+ * nối lại": API làm việc này một chỗ duy nhất trong ChannelSyncService.afterConnect (chung cho token và Facebook Login).
  * Ném InboxValidationError nếu token sai.
  */
 export async function connectMessengerPage(
@@ -267,7 +268,11 @@ export async function updateChannel(
   return toDto(row);
 }
 
-/** Ngắt kết nối: thử unsubscribeApp (bỏ qua lỗi), xóa credentials, status disconnected. Giữ dữ liệu hội thoại. */
+/**
+ * Ngắt kết nối: thử unsubscribeApp (bỏ qua lỗi), xóa credentials, status disconnected. Giữ dữ liệu hội thoại.
+ * Nhân viên tự ngắt KHÔNG phải lỗi hệ thống: không báo; đợt lỗi đang có (nếu kênh đã hỏng trước đó) được giữ để khi
+ * kết nối lại vẫn có thẻ "đã kết nối lại" (xóa kênh thì xóa im lặng).
+ */
 export async function disconnectChannel(
   db: Db,
   deps: { graph: MessengerGraphApi; cipher: CredentialsCipher; actorUserId: string },

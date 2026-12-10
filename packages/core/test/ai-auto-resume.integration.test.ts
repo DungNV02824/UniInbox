@@ -26,7 +26,6 @@ import {
   listAiOutageWaitingModels,
   resumeAiOutageHandoffs,
 } from '../src/ai/auto-resume';
-import { AI_OUTAGE_LARK_KEY_PREFIX } from '../src/ai/ai-outage-claims';
 import { LlmError } from '../src/ai/llm';
 import { LARK_AI_OUTAGE_NOTE, LARK_AI_OUTAGE_TITLE } from '../src/ai/lark';
 import { rejectHandoffWithAiReply } from '../src/ai/handoff-reject';
@@ -37,7 +36,8 @@ import {
   processHandoffReminderJob,
 } from '../src/ai/runtime';
 import { ackHandoff, resolveHandoff } from '../src/ai/service';
-import { putAiSettings } from '../src/ai/settings';
+import { putAiSettings, putLarkErrorSettings, SETTING_KEYS } from '../src/ai/settings';
+import { LEGACY_AI_OUTAGE_LARK_KEY_PREFIX, SYSTEM_ERROR_KEY_PREFIX } from '../src/system-errors/keys';
 import { loadPendingMessages, loadTurnHistory } from '../src/ai/turn-input';
 import { getConversationSummary } from '../src/inbox/queries';
 import { createAiKit, llmReply, type AiTestKit } from './helpers/ai-fakes';
@@ -56,6 +56,15 @@ let channel: ChannelAccount;
 let kit: AiTestKit;
 const ctx = makeCtx();
 const DAY = 24 * HOUR;
+/** Nhóm nhận thông báo lỗi (app_settings 'lark_errors'). */
+const ERR_HOOK = 'https://open.larksuite.com/open-apis/bot/v2/hook/nhom-loi';
+/** Xóa trạng thái đợt lỗi (đợt "AI tạm ngừng" mới + dòng cũ ai_outage_lark:*). */
+const clearOutageState = () =>
+  t.db
+    .delete(appSettings)
+    .where(
+      sql`starts_with(${appSettings.key}, ${SYSTEM_ERROR_KEY_PREFIX}) or starts_with(${appSettings.key}, ${LEGACY_AI_OUTAGE_LARK_KEY_PREFIX})`,
+    );
 const BILLING =
   'Gemini HTTP 402: Your prepayment credits are depleted. Please go to AI Studio to manage your billing.';
 const noReply = () => ({
@@ -133,13 +142,15 @@ beforeEach(async () => {
   kit = createAiKit(ctx);
   // Mỗi test tự tạo ứng viên: đóng handoff còn mở của test trước (job quét toàn bảng).
   await t.db.update(handoffs).set({ resolvedAt: new Date() }).where(isNull(handoffs.resolvedAt));
-  // Trạng thái "đã báo AI tạm ngừng" (Lark) của test trước.
-  await t.db.delete(appSettings).where(sql`starts_with(${appSettings.key}, ${AI_OUTAGE_LARK_KEY_PREFIX})`);
+  // Đợt "AI tạm ngừng" và nhóm nhận lỗi của test trước.
+  await clearOutageState();
+  await t.db.delete(appSettings).where(eq(appSettings.key, SETTING_KEYS.larkErrors));
   await putAiSettings(t.db, t.admin.id, { enabled: true });
 });
 
 describe('lượt AI lỗi ⇒ handoff auto_resume', () => {
-  it('Gemini 402 (hết tiền) ⇒ handoff auto_resume = true, tóm tắt giữ "Lỗi gọi AI: …", Lark một thẻ "AI tạm ngừng"', async () => {
+  it('Gemini 402 (hết tiền) ⇒ handoff auto_resume = true, tóm tắt giữ "Lỗi gọi AI: …", nhóm nhận lỗi một thẻ "AI tạm ngừng"', async () => {
+    await putLarkErrorSettings(t.db, t.admin.id, { webhookUrl: ERR_HOOK, secret: null }, kit.deps.cipher);
     const bot = await createBot({ handoffReminderMin: 10 });
     const conv = await botConversation(bot);
     await addMessage(t.db, conv, { text: 'Shop ơi', sentAt: new Date(Date.now() - 5_000) });
@@ -152,8 +163,9 @@ describe('lượt AI lỗi ⇒ handoff auto_resume', () => {
     expect(h).toMatchObject({ autoResume: true, createdBy: 'ai', resolvedAt: null });
     expect(h!.summary.startsWith('Lỗi gọi AI: Gemini HTTP 402')).toBe(true);
     expect(await convOf(conv.id)).toMatchObject({ status: 'pending_human', aiMode: 'off' });
-    // Không thẻ "Cần người" riêng của hội thoại: nhóm nhận MỘT thẻ "AI tạm ngừng" (lý do rút gọn, không tên khách).
-    expect(kit.lark.calls).toHaveLength(1);
+    // Không thẻ "Cần người" riêng của hội thoại (nhóm chung không nhận gì): nhóm nhận lỗi nhận MỘT thẻ "AI tạm ngừng"
+    // (lý do rút gọn, không tên khách).
+    expect(kit.lark.calls.map((c) => c.url)).toEqual([ERR_HOOK]);
     const outageCard = JSON.stringify(kit.lark.calls[0]!.body);
     expect(outageCard).toContain(LARK_AI_OUTAGE_TITLE);
     expect(outageCard).toContain('Hết tiền Gemini (HTTP 402)');
@@ -443,8 +455,8 @@ describe('resumeAiOutageHandoffs — job tự trả lại cho bot', () => {
       'autoResume',
     );
     kit.lark.calls.length = 0;
-    // AI đã hoạt động lại (hết trạng thái "đã báo AI tạm ngừng") ⇒ nhắc Lark như handoff thường, không ghi chú lỗi AI.
-    await t.db.delete(appSettings).where(sql`starts_with(${appSettings.key}, ${AI_OUTAGE_LARK_KEY_PREFIX})`);
+    // AI đã hoạt động lại (hết đợt "AI tạm ngừng") ⇒ nhắc Lark như handoff thường, không ghi chú lỗi AI.
+    await clearOutageState();
     expect(
       await processHandoffReminderJob(t.db, kit.deps, {
         conversationId: agentWrote.conv.id,
