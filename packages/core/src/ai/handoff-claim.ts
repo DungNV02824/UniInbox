@@ -255,3 +255,15 @@ function sentenceClaimsWithClauses(
   }
   return false;
 }
+
+/** Đầu tóm tắt của handoff do hệ thống tự chuyển (bot nói đã chuyển mà không gọi escalate — orchestrator). */
+export const AUTO_CLAIM_HANDOFF_SUMMARY_PREFIX =
+  'Bot báo người nhắn đã chuyển cho nhân viên nhưng không gọi escalate — hệ thống tự chuyển.';
+
+/**
+ * Handoff do bộ chặn "tự nói đã chuyển" tạo (nhận theo tóm tắt đã lưu) ⇒ KHÔNG gửi thẻ Lark, kể cả thẻ nhắc lại
+ * (chủ quyết định 2026-12-22: loại thẻ này gây nhiễu nhóm Lark). Hội thoại vẫn "Cần người" trong app.
+ */
+export function isAutoClaimHandoffSummary(summary: string | null | undefined): boolean {
+  return (summary ?? '').trimStart().startsWith(AUTO_CLAIM_HANDOFF_SUMMARY_PREFIX);
+}

@@ -6,7 +6,7 @@ import {
   type ChatbotTestImage,
   type LlmUsage,
 } from '@dezon/shared';
-import { claimsHandoffInReply } from './handoff-claim';
+import { AUTO_CLAIM_HANDOFF_SUMMARY_PREFIX, claimsHandoffInReply } from './handoff-claim';
 import {
   isLlmOutageError,
   LLM_CALL_ERROR_PREFIX,
@@ -311,9 +311,7 @@ function withCorrection(contents: readonly LlmContent[], text: string): LlmConte
 
 /** Tóm tắt tự động cho nhân viên khi hệ thống tự chuyển (bot nói đã chuyển mà không gọi escalate). */
 function autoHandoffSummary(bubbles: readonly string[]): string {
-  return sanitizeAgentSummary(
-    `Bot báo người nhắn đã chuyển cho nhân viên nhưng không gọi escalate — hệ thống tự chuyển. Bot đã nhắn: ${bubbles.join(' / ')}`,
-  );
+  return sanitizeAgentSummary(`${AUTO_CLAIM_HANDOFF_SUMMARY_PREFIX} Bot đã nhắn: ${bubbles.join(' / ')}`);
 }
 
 /** reply tự nói đã chuyển ⇒ escalate 'other', gửi chính các bong bóng đó (giờ đã đúng sự thật) thay handoffMessage. */

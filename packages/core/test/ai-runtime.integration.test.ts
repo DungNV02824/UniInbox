@@ -1112,7 +1112,7 @@ describe('escalate kèm tin cho khách', () => {
     expect(kit.lark.calls).toHaveLength(1);
   });
 
-  it('reply VẪN tự nói đã chuyển sau khi gọi lại ⇒ hệ thống tự chuyển người thật, gửi bong bóng đó', async () => {
+  it('reply VẪN tự nói đã chuyển sau khi gọi lại ⇒ hệ thống tự chuyển người thật, gửi bong bóng đó, KHÔNG thẻ Lark', async () => {
     const bot = await createBot({ handoffMessage: HANDOFF });
     const conv = await botConversation(bot);
     await addMessage(t.db, conv, { text: 'Em gửi đủ ảnh rồi nhé', sentAt: secAgo(3) });
@@ -1130,7 +1130,9 @@ describe('escalate kèm tin cho khách', () => {
       'reply',
       'handoff_claim_guard',
     ]);
-    expect(kit.lark.calls).toHaveLength(1);
+    // Chủ quyết định 2026-12-22: loại "hệ thống tự chuyển" chỉ hiện "Cần người" trong app, không gửi nhóm Lark.
+    expect(kit.lark.calls).toHaveLength(0);
+    expect(kit.publisher.events.some((e) => e.event === 'handoff.created')).toBe(true);
   });
 
   it('độ tự tin thấp ⇒ KHÔNG gửi câu trả lời không chắc, chỉ handoffMessage', async () => {

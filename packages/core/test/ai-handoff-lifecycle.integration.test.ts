@@ -4,6 +4,7 @@ import { chatbots, conversations, handoffs, type ChannelAccount, type Chatbot } 
 import { and, eq, isNull } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { escalateConversation, processHandoffReminderJob } from '../src/ai/escalate';
+import { AUTO_CLAIM_HANDOFF_SUMMARY_PREFIX } from '../src/ai/handoff-claim';
 import { deleteChatbot, needsChatbotKick, setConversationChatbot } from '../src/ai/service';
 import { updateConversation } from '../src/inbox/commands';
 import { createAiKit } from './helpers/ai-fakes';
@@ -286,6 +287,24 @@ describe('nhắc lại "chưa ai nhận hội thoại" theo từng bot (handoffR
     await t.db.update(chatbots).set({ handoffReminderMin: 0 }).where(eq(chatbots.id, bot.id));
     expect(await processHandoffReminderJob(t.db, kit.deps, data)).toBe(false);
     expect(kit.lark.calls).toHaveLength(2);
+  });
+
+  it('hệ thống tự chuyển vì bot nói "đã chuyển" ⇒ không thẻ Lark (cả lúc chuyển lẫn thẻ nhắc), nhắc trong app vẫn phát', async () => {
+    const bot = await createBot({ handoffReminderMin: 20 });
+    const conv = await createConversation(t.db, { channel, chatbotId: bot.id, aiMode: 'auto' });
+    const kit = createAiKit(ctx);
+    const res = await escalateConversation(t.db, kit.deps, conv.id, {
+      reasonCode: 'other',
+      summary: `${AUTO_CLAIM_HANDOFF_SUMMARY_PREFIX} Bot đã nhắn: Em gửi hồ sơ cho bộ phận tuyển dụng xem nha!`,
+      createdBy: 'ai',
+    });
+    expect(res.created).toBe(true);
+    expect(kit.lark.calls).toHaveLength(0);
+    const data = { conversationId: conv.id, handoffId: res.handoffId };
+    expect(await processHandoffReminderJob(t.db, kit.deps, data)).toBe(true);
+    expect(kit.lark.calls).toHaveLength(0);
+    const reminder = kit.publisher.events.filter((e) => e.event === 'handoff.created').at(-1)!;
+    expect(reminder.payload).toMatchObject({ conversationId: conv.id, reminder: true });
   });
 
   it('hội thoại không có bot ⇒ dùng env (HANDOFF_ESCALATE_AFTER_MIN); env 0 ⇒ không nhắc', async () => {

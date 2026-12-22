@@ -18,6 +18,7 @@ import {
   errorText,
   insertBotMessages,
 } from './delivery';
+import { isAutoClaimHandoffSummary } from './handoff-claim';
 import { buildHandoffLarkCard } from './lark';
 import { notifyConversationLark } from './lark-groups';
 import type { AiRuntimeDeps } from './runtime';
@@ -587,7 +588,11 @@ export async function escalateConversation(
   // Lỗi AI lẻ (gọi thử AI vẫn được — vd. một lượt nhiều ảnh hết giờ) ⇒ không mở đợt "AI tạm ngừng": báo hội thoại này
   // bằng thẻ "Cần người" thường (ghi rõ sẽ tự trả lại cho bot); đang có đợt thì thẻ vẫn bị bỏ (automatic).
   const outageConfirmed = autoResume ? (await outageLark()).confirmed : false;
-  if (!outageConfirmed) {
+  // Hệ thống tự chuyển vì bot nói "đã chuyển" mà không gọi escalate ⇒ chỉ "Cần người" trong app, KHÔNG thẻ Lark.
+  const autoClaim = isAutoClaimHandoffSummary(input.summary);
+  if (autoClaim) {
+    deps.logger.info({ conversationId }, 'Bỏ qua thẻ Lark: hệ thống tự chuyển vì bot nói đã chuyển');
+  } else if (!outageConfirmed) {
     await notifyLarkSafe(db, deps, {
       conversationId,
       chatbotId: info.botId,
@@ -675,7 +680,13 @@ export async function processHandoffReminderJob(
   );
   if (reminderMin <= 0) return false;
 
-  if (row.autoResume === true) {
+  if (isAutoClaimHandoffSummary(row.summary)) {
+    // Hệ thống tự chuyển vì bot nói "đã chuyển" mà không gọi escalate ⇒ không thẻ Lark (cả thẻ nhắc). Nhắc trong app vẫn phát.
+    deps.logger.info(
+      { conversationId: data.conversationId, handoffId: data.handoffId, reason: 'auto_claim' },
+      'Bỏ qua nhắc Lark: hệ thống tự chuyển vì bot nói đã chuyển',
+    );
+  } else if (row.autoResume === true) {
     // Lỗi phía AI mà worker vẫn sẽ tự trả lại cho bot ⇒ không nhắc qua Lark: đợt "AI tạm ngừng" đã báo MỘT thẻ tới
     // nhóm nhận lỗi (ai-outage-lark) — không thẻ riêng cho từng hội thoại. Nhắc trong app vẫn phát.
     deps.logger.info(
