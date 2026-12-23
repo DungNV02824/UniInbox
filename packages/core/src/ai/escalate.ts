@@ -175,7 +175,7 @@ async function loadConversationInfo(db: Db, conversationId: string) {
   return row;
 }
 
-const conversationUrl = (appUrl: string, conversationId: string) =>
+export const conversationUrl = (appUrl: string, conversationId: string) =>
   `${appUrl.replace(/\/+$/, '')}/inbox/${conversationId}`;
 
 /**
