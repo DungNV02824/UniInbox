@@ -12,7 +12,7 @@
 // tin commit muộn có thể có created_at nhỏ hơn tin kích hoạt của lần chạy trước — so mốc thuần sẽ bỏ sót mãi.
 // Lần chạy bị hủy (chống đua) ghi trigger rỗng nên không đẩy mốc: lần chạy lại thấy đủ tin. So sánh created_at
 // hoàn toàn trong SQL, không qua Date của JS (mất micro giây).
-import { aiRuns, handoffs, messages, users } from '@dezon/db';
+import { aiRuns, contacts, conversations, handoffs, messages, users } from '@dezon/db';
 import { HANDOFF_REASON_LABELS, type HandoffReasonCode, type MessageAttachment } from '@dezon/shared';
 import { and, asc, desc, eq, sql, type SQL } from 'drizzle-orm';
 import type { DbLike } from '../inbox/read-model';
@@ -21,6 +21,7 @@ import type { MediaStorage } from '../media/types';
 import { notAutomatedEcho } from '../pipeline/automation-echo';
 import type { PipelineLogger } from '../pipeline/types';
 import { errorText } from './delivery';
+import { askedQuestions, compactEarlierMessages, knownCustomerFacts, type CustomerMemory } from './memory';
 import { NOTIFY_STAFF_SYSTEM_PREFIX } from './notify-staff';
 import {
   CHATBOT_HISTORY_LIMIT,
@@ -178,6 +179,56 @@ export async function hasAgentMessageAfter(
 export interface TurnHistory {
   history: ChatHistoryItem[];
   newMessages: ChatHistoryItem[];
+  /** Hồ sơ khách đã lưu + tin cũ hơn khoảng lịch sử, rút gọn — để bot không hỏi lại điều khách đã nói. */
+  memory: CustomerMemory;
+}
+
+/** Số tin cũ (trước khoảng lịch sử đầy đủ) tối đa đọc để rút gọn. */
+const EARLIER_SCAN_LIMIT = 1_000;
+
+/** Trí nhớ của lượt: hồ sơ khách (luôn đọc) + tin trước CHATBOT_HISTORY_LIMIT tin cuối (chỉ khi hội thoại dài hơn). */
+async function loadCustomerMemory(
+  db: DbLike,
+  conversationId: string,
+  hasEarlier: boolean,
+): Promise<CustomerMemory> {
+  const [[contact], earlier] = await Promise.all([
+    db
+      .select({
+        phone: contacts.phone,
+        phoneSource: contacts.phoneSource,
+        profileFields: contacts.profileFields,
+      })
+      .from(conversations)
+      .innerJoin(contacts, eq(contacts.id, conversations.contactId))
+      .where(eq(conversations.id, conversationId)),
+    hasEarlier
+      ? db
+          .select({
+            senderType: messages.senderType,
+            text: messages.text,
+            attachments: messages.attachments,
+            agentName: users.name,
+          })
+          .from(messages)
+          .leftJoin(users, eq(users.id, messages.senderUserId))
+          .where(historyMessagesWhere(conversationId))
+          .orderBy(desc(messages.sentAt), desc(messages.createdAt), desc(messages.id))
+          .offset(CHATBOT_HISTORY_LIMIT)
+          .limit(EARLIER_SCAN_LIMIT)
+      : [],
+  ]);
+  const older = earlier.reverse().map((r): ChatHistoryItem => ({
+    role: r.senderType,
+    text: r.text,
+    attachmentCount: r.attachments.length,
+    ...(r.senderType === 'agent' ? { agentName: r.agentName } : {}),
+  }));
+  return {
+    facts: contact ? knownCustomerFacts(contact) : [],
+    earlier: compactEarlierMessages(older),
+    asked: askedQuestions(older),
+  };
 }
 
 /** Dòng [Hệ thống] khi hội thoại được chuyển cho nhân viên. */
@@ -195,12 +246,20 @@ const HISTORY_HANDOFF_LIMIT = 5;
  */
 const isNotifyStaffSystem = sql`(${messages.raw} -> 'notifyStaff' is not null or starts_with(${messages.text}, ${NOTIFY_STAFF_SYSTEM_PREFIX}))`;
 
+/** Tin thuộc lịch sử của bot: bỏ tin system, trừ tin "Đã báo nhân viên …". */
+const historyMessagesWhere = (conversationId: string): SQL | undefined =>
+  and(
+    eq(messages.conversationId, conversationId),
+    sql`(${messages.senderType} <> 'system' or ${isNotifyStaffSystem})`,
+  );
+
 /**
  * CHATBOT_HISTORY_LIMIT tin cuối (bỏ tin system, TRỪ tin "Đã báo nhân viên …" của notifyStaffKeyword), chia thành
  * lịch sử + tin mới (thuộc `pendingIds`). Tin "Đã báo nhân viên" thành dòng role 'system' (staffNotified: true) ⇒
  * lượt sau model biết nhân viên ĐÃ được báo thật (được nói "em đã báo nhân viên", quy tắc 7) mà không chuyển người.
  * Lịch sử chèn thêm dòng role 'system' theo thời gian từ bảng handoffs (lúc chuyển người + lúc "trả lại cho
  * AI") để model biết yêu cầu cũ đã được nhân viên xử lý (không escalate lại vì yêu cầu cũ).
+ * `memory` = hồ sơ khách + các tin cũ hơn khoảng đó, rút gọn (loadCustomerMemory).
  */
 export async function loadTurnHistory(
   db: DbLike,
@@ -223,16 +282,12 @@ export async function loadTurnHistory(
     })
     .from(messages)
     .leftJoin(users, eq(users.id, messages.senderUserId))
-    .where(
-      and(
-        eq(messages.conversationId, conversationId),
-        sql`(${messages.senderType} <> 'system' or ${isNotifyStaffSystem})`,
-      ),
-    )
+    .where(historyMessagesWhere(conversationId))
     // Cùng khóa với orderPendingBySentAt (sent_at, created_at, id) ⇒ "Ảnh k/N" khớp thứ tự dòng tin.
     .orderBy(desc(messages.sentAt), desc(messages.createdAt), desc(messages.id))
     .limit(CHATBOT_HISTORY_LIMIT);
   rows.reverse();
+  const memory = await loadCustomerMemory(db, conversationId, rows.length >= CHATBOT_HISTORY_LIMIT);
 
   // Mốc handoff trong khoảng lịch sử đã tải (đủ giới hạn ⇒ chỉ lấy mốc từ tin cũ nhất trở đi). Handoff CÒN MỞ luôn
   // được lấy (kể cả tạo trước khoảng đó): bot aiHandoffMode 'continue' cần biết hội thoại đang chờ nhân viên.
@@ -271,7 +326,7 @@ export async function loadTurnHistory(
   }
   markers.sort((a, b) => a.sentAt!.getTime() - b.sentAt!.getTime());
 
-  const out: TurnHistory = { history: [], newMessages: [] };
+  const out: TurnHistory = { history: [], newMessages: [], memory };
   let mi = 0;
   for (const r of rows) {
     while (mi < markers.length && markers[mi]!.sentAt! <= r.sentAt && !pendingIds.has(r.id)) {

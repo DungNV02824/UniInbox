@@ -250,7 +250,7 @@ export async function rejectHandoffWithAiReply(
   // 4. AI soạn tin theo bot đang gắn.
   // Tin khách chưa xử lý đọc TRƯỚC lịch sử ⇒ chắc chắn nằm trong lịch sử AI thấy; bước 5 đánh dấu đã xử lý.
   const pendingBefore = await loadPendingMessages(db, conversationId);
-  const [{ history }, businessHours] = await Promise.all([
+  const [{ history, memory }, businessHours] = await Promise.all([
     loadTurnHistory(db, conversationId, []),
     getBusinessHours(db),
   ]);
@@ -266,6 +266,7 @@ export async function rejectHandoffWithAiReply(
     {
       chatbot: toChatbotConfig(bot),
       history,
+      memory,
       newMessages: [],
       channelName: target.channelName,
       businessHours,

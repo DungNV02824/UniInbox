@@ -845,7 +845,7 @@ async function runChatbotTurnAndCommit(
   const conversationId = conv.id;
   const triggerMessageIds = pending.map((m) => m.id);
   const model = bot.model ?? deps.config.defaultModel;
-  const [{ history, newMessages }, images, businessHours] = await Promise.all([
+  const [{ history, newMessages, memory }, images, businessHours] = await Promise.all([
     loadTurnHistory(db, conversationId, pending),
     loadPromptImages(deps.storage, pending, deps.logger),
     getBusinessHours(db),
@@ -861,6 +861,7 @@ async function runChatbotTurnAndCommit(
     {
       chatbot,
       history,
+      memory,
       newMessages,
       channelName: conv.channelName,
       businessHours,
@@ -1327,7 +1328,7 @@ async function runFollowUpTurnAndCommit(
 ): Promise<{ result: AiReplyOutcome; botReplyQueued: boolean }> {
   const conversationId = conv.id;
   const model = bot.model ?? deps.config.defaultModel;
-  const [{ history }, businessHours] = await Promise.all([
+  const [{ history, memory }, businessHours] = await Promise.all([
     loadTurnHistory(db, conversationId, []),
     getBusinessHours(db),
   ]);
@@ -1348,6 +1349,7 @@ async function runFollowUpTurnAndCommit(
     {
       chatbot: toChatbotConfig(bot),
       history,
+      memory,
       newMessages: [],
       channelName: conv.channelName,
       businessHours,

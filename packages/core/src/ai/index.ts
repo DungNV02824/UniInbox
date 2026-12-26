@@ -5,6 +5,7 @@ export * from './speed';
 export * from './tools';
 export * from './prefilter';
 export * from './business-hours';
+export * from './memory';
 export * from './prompt';
 export * from './orchestrator';
 export * from './config';

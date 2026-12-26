@@ -17,6 +17,7 @@ import {
   type LlmResponse,
 } from './llm';
 import { keywordHandoffReason, matchHandoffKeyword } from './prefilter';
+import type { CustomerMemory } from './memory';
 import { buildChatbotPrompt, llmTimeoutExtraMsForImages, type ReengageGuidance } from './prompt';
 import { thinkingForSpeed } from './speed';
 import {
@@ -70,6 +71,8 @@ export interface ChatbotTurnDeps {
 export interface ChatbotTurnInput {
   chatbot: ChatbotConfig;
   history: ChatHistoryItem[];
+  /** Hồ sơ khách + tin cũ rút gọn (loadTurnHistory) ⇒ bot không hỏi lại điều đã biết. Thiếu ⇒ không có (Chat thử). */
+  memory?: CustomerMemory;
   /** Tin khách mới chưa xử lý (≥ 1 khi chạy thật). */
   newMessages: ChatHistoryItem[];
   channelName: string;
@@ -356,11 +359,17 @@ export function handoffContinuesInTurn(
 }
 
 /**
+ * Chỉ lần báo nhân viên trong chừng này dòng cuối mới cho phép bot nói "em đã báo nhân viên": lịch sử giờ dài hơn
+ * (CHATBOT_HISTORY_LIMIT), lần báo quá cũ thường là chuyện khác.
+ */
+const STAFF_NOTIFIED_LOOKBACK = 30;
+
+/**
  * Lịch sử của lượt có dòng [Hệ thống] "Đã báo nhân viên …" THẬT (loadTurnHistory: tin system của notifyStaffKeyword,
  * staffNotified) ⇒ nhân viên đã thật sự được báo ở lượt trước: bot nói "em đã báo nhân viên rồi ạ" là đúng sự thật.
  */
 export function historyHasStaffNotified(history: readonly ChatHistoryItem[]): boolean {
-  return history.some((h) => h.role === 'system' && h.staffNotified === true);
+  return history.slice(-STAFF_NOTIFIED_LOOKBACK).some((h) => h.role === 'system' && h.staffNotified === true);
 }
 
 /**
@@ -519,6 +528,7 @@ export async function runChatbotTurn(
     const prompt = buildChatbotPrompt({
       chatbot,
       history: input.history,
+      ...(input.memory ? { memory: input.memory } : {}),
       newMessages: input.newMessages,
       channelName: input.channelName,
       businessHours: input.businessHours,
