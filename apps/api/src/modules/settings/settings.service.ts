@@ -22,7 +22,7 @@ import {
   type SystemErrorDeps,
   updateLarkGroup,
 } from '@dezon/core';
-import { type Db, larkGroups } from '@dezon/db';
+import { channelAccounts, type Db, larkGroupChatbots, larkGroups } from '@dezon/db';
 import {
   type AiSettings,
   type BusinessHours,
@@ -36,7 +36,7 @@ import {
   type UpdateLarkSettingsRequest,
 } from '@dezon/shared';
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, notInArray } from 'drizzle-orm';
 import { APP_CONFIG, type AppConfig } from '../../config';
 import { HTTP_FETCH } from '../../infra/ai/ai.constants';
 import { DB } from '../../infra/db/db.constants';
@@ -45,6 +45,10 @@ import { SYSTEM_ERROR_DEPS } from '../../infra/system-errors/system-errors.const
 
 export const LARK_NOT_CONFIGURED_MESSAGE = 'Chưa cấu hình webhook Lark';
 export const LARK_ERRORS_NOT_CONFIGURED_MESSAGE = 'Chưa cấu hình webhook nhóm nhận thông báo lỗi';
+/** Thẻ thử nêu tối đa chừng này tên kênh, còn lại gộp "và N kênh khác". */
+const TEST_CARD_MAX_CHANNELS = 3;
+/** Tên trên thẻ thử khi nhóm chưa có kênh nào đang kết nối. */
+const TEST_CARD_FALLBACK_CHANNEL = 'Dezon Inbox';
 export const LARK_ERRORS_TEST_FAILED_PREFIX = 'Không gửi được thẻ thử tới nhóm nhận thông báo lỗi: ';
 
 /** Cài đặt chung (app_settings): giờ làm việc, Lark, công tắc AI tổng. */
@@ -112,7 +116,7 @@ export class SettingsService {
   async testLark(): Promise<{ ok: true }> {
     const settings = await this.larkConfig();
     if (!settings) throw new BadRequestException(LARK_NOT_CONFIGURED_MESSAGE);
-    await notifyLark(settings, this.testCard(), { fetch: this.fetchFn });
+    await notifyLark(settings, this.testCard(await this.testChannelName(null)), { fetch: this.fetchFn });
     // Gửi thử được ⇒ nhóm chung đang có đợt "không gửi được" thì kết thúc (thẻ "đã gửi lại được" tới nhóm lỗi).
     await reportLarkWebhookOk(this.db, this.systemErrors, {
       larkGroupId: null,
@@ -143,7 +147,7 @@ export class SettingsService {
    */
   async testLarkGroup(id: string): Promise<{ ok: true }> {
     const settings = await getLarkGroupConfig(this.db, this.cipher, id);
-    await notifyLark(settings, this.testCard(), { fetch: this.fetchFn });
+    await notifyLark(settings, this.testCard(await this.testChannelName(id)), { fetch: this.fetchFn });
     await reportLarkWebhookOk(this.db, this.systemErrors, {
       larkGroupId: id,
       groupName: await this.larkGroupName(id),
@@ -160,11 +164,42 @@ export class SettingsService {
     return row?.name ?? '';
   }
 
-  private testCard() {
+  /**
+   * Tên kênh THẬT mà nhóm Lark này nhận thông báo, để thẻ thử giống thẻ thật: kênh đang kết nối có bot mặc định
+   * thuộc nhóm. `null` = nhóm chung ⇒ kênh có bot không thuộc nhóm nào (cùng quy tắc getLarkTargets của core).
+   */
+  private async testChannelName(larkGroupId: string | null): Promise<string> {
+    const linked = this.db.select({ id: larkGroupChatbots.chatbotId }).from(larkGroupChatbots);
+    const rows = await this.db
+      .select({ name: channelAccounts.displayName })
+      .from(channelAccounts)
+      .where(
+        and(
+          eq(channelAccounts.status, 'connected'),
+          isNotNull(channelAccounts.defaultChatbotId),
+          larkGroupId
+            ? inArray(
+                channelAccounts.defaultChatbotId,
+                linked.where(eq(larkGroupChatbots.larkGroupId, larkGroupId)),
+              )
+            : notInArray(channelAccounts.defaultChatbotId, linked),
+        ),
+      )
+      .orderBy(asc(channelAccounts.displayName));
+    if (rows.length === 0) return TEST_CARD_FALLBACK_CHANNEL;
+    const shown = rows
+      .slice(0, TEST_CARD_MAX_CHANNELS)
+      .map((row) => row.name)
+      .join(', ');
+    const hidden = rows.length - TEST_CARD_MAX_CHANNELS;
+    return hidden > 0 ? `${shown} và ${hidden} kênh khác` : shown;
+  }
+
+  private testCard(channelName: string) {
     return buildHandoffLarkCard({
       test: true,
       contactName: 'Khách hàng thử',
-      channelName: 'Dezon Inbox',
+      channelName,
       reasonLabel: 'Thử kết nối Lark',
       summary: 'Đây là thẻ thử. Khi AI chuyển hội thoại cho người thật, thông báo sẽ hiện như thế này.',
       conversationUrl: `${this.config.APP_URL.replace(/\/+$/, '')}/inbox`,

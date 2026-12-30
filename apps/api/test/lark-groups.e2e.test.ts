@@ -1,6 +1,6 @@
 // E2E "Nhóm Lark theo chatbot": /settings/lark/groups (CRUD + Gửi thử, chỉ admin) và thẻ Lark khi bấm nút banner
 // "Cần người" đi đúng nhóm của bot (không thuộc nhóm nào ⇒ nhóm chung như trước).
-import { createDb, type Db, handoffs, conversations } from '@dezon/db';
+import { channelAccounts, createDb, type Db, handoffs, conversations } from '@dezon/db';
 import { type ChatbotDto, type LarkGroupDto, type LoginResponse } from '@dezon/shared';
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { eq } from 'drizzle-orm';
@@ -182,6 +182,65 @@ describe('CRUD /settings/lark/groups', () => {
     expect(deleted.body).toBe('');
     expect((await asAdmin('GET', '/settings/lark/groups')).json()).toEqual([]);
   });
+
+  it('Gửi thử: thẻ ghi tên kênh THẬT của nhóm; nhóm chung chỉ nêu kênh có bot ngoài mọi nhóm', async () => {
+    const [grouped, ungrouped] = [
+      await createBot({ name: 'Bot thẻ thử trong nhóm' }),
+      await createBot({ name: 'Bot thẻ thử ngoài nhóm' }),
+    ];
+    const created = await asAdmin('POST', '/settings/lark/groups', {
+      name: 'Nhóm thẻ thử',
+      webhookUrl: HOOK_A,
+      chatbotIds: [grouped.id],
+    });
+    const { id } = created.json<LarkGroupDto>();
+    const cardAfter = async (url: string) => {
+      larkCalls.length = 0;
+      expect((await asAdmin('POST', url)).statusCode).toBe(200);
+      // Chỉ ô "Kênh": tiêu đề thẻ thử luôn có tên phần mềm "Dezon Inbox".
+      return /\*\*Kênh:?\*\*[^"]*/.exec(JSON.stringify(larkCalls[0]!.body))?.[0] ?? '';
+    };
+    const groupUrl = `/settings/lark/groups/${id}/test`;
+    const channel = (displayName: string, chatbotId: string, status: 'connected' | 'disconnected') => ({
+      type: 'messenger' as const,
+      displayName,
+      externalId: `the-thu-${displayName}`,
+      status,
+      defaultChatbotId: chatbotId,
+    });
+
+    // Chưa có kênh nào ⇒ tên mặc định.
+    expect(await cardAfter(groupUrl)).toContain('Dezon Inbox');
+
+    const rows = await db
+      .insert(channelAccounts)
+      .values([
+        channel('Kênh A', grouped.id, 'connected'),
+        channel('Kênh Đã Ngắt', grouped.id, 'disconnected'),
+        channel('Kênh Ngoài', ungrouped.id, 'connected'),
+      ])
+      .returning({ id: channelAccounts.id });
+    const one = await cardAfter(groupUrl);
+    expect(one).toContain('Kênh A');
+    expect(one).not.toContain('Dezon Inbox');
+    expect(one).not.toContain('Kênh Đã Ngắt');
+    expect(one).not.toContain('Kênh Ngoài');
+
+    const global = await cardAfter('/settings/lark/test');
+    expect(global).toContain('Kênh Ngoài');
+    expect(global).not.toContain('Kênh A');
+
+    const extra = await db
+      .insert(channelAccounts)
+      .values(['Kênh B', 'Kênh C', 'Kênh D', 'Kênh E'].map((n) => channel(n, grouped.id, 'connected')))
+      .returning({ id: channelAccounts.id });
+    expect(await cardAfter(groupUrl)).toContain('Kênh A, Kênh B, Kênh C và 2 kênh khác');
+
+    for (const row of [...rows, ...extra]) {
+      await db.delete(channelAccounts).where(eq(channelAccounts.id, row.id));
+    }
+    expect((await asAdmin('DELETE', `/settings/lark/groups/${id}`)).statusCode).toBe(204);
+  });
 });
 
 describe('thẻ Lark khi bấm nút banner đi theo nhóm của bot', () => {
@@ -196,14 +255,12 @@ describe('thẻ Lark khi bấm nút banner đi theo nhóm của bot', () => {
         handoffAt: new Date(),
       })
       .where(eq(conversations.id, conversationId));
-    await db
-      .insert(handoffs)
-      .values({
-        conversationId,
-        reasonCode: 'other',
-        summary: 'Công trình 33 Trần Quang Diệu',
-        createdBy: 'ai',
-      });
+    await db.insert(handoffs).values({
+      conversationId,
+      reasonCode: 'other',
+      summary: 'Công trình 33 Trần Quang Diệu',
+      createdBy: 'ai',
+    });
   }
 
   async function reset(conversationId: string): Promise<void> {
