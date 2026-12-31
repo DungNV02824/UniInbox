@@ -151,7 +151,7 @@ describe('loadPromptImages: giới hạn, metadata, định dạng', () => {
     }
   });
 
-  it('loại theo metadata TRƯỚC khi đọc kho: quá lớn / GIF / định dạng lạ / tải hỏng / vượt tổng — không đọc các ảnh đó', async () => {
+  it('loại theo metadata TRƯỚC khi đọc kho: quá lớn / định dạng lạ / tải hỏng / vượt tổng — không đọc các ảnh đó', async () => {
     for (const k of [
       'pre-a.jpg',
       'pre-b.jpg',
@@ -159,6 +159,7 @@ describe('loadPromptImages: giới hạn, metadata, định dạng', () => {
       'pre-d.jpg',
       'pre-ok.webp',
       'anim.gif',
+      'pic.bmp',
       'huge.heic',
     ]) {
       await kit.storage.put(k, Buffer.from([k.charCodeAt(4), 1, 2]), 'image/jpeg');
@@ -170,7 +171,8 @@ describe('loadPromptImages: giới hạn, metadata, định dạng', () => {
         attachments: [
           sized('pre-a.jpg', 'image/jpeg', Math.floor(3.9 * MB)), // vượt tổng theo metadata (b, c, d = 11,7 MB)
           sized('huge.heic', 'image/heic', 20 * MB), // quá lớn theo metadata — không đọc
-          sized('anim.gif', 'image/gif', 2000), // GIF — Gemini không nhận
+          sized('pic.bmp', 'image/bmp', 2000), // định dạng Gemini không nhận
+          sized('anim.gif', 'image/gif', 2000), // GIF không tính là ảnh khách gửi
           { type: 'image', storage_key: '', mime: 'application/octet-stream' }, // tải hỏng lúc nhận
           sized('pre-b.jpg', 'image/jpeg', Math.floor(3.9 * MB)),
           sized('pre-c.jpg', 'image/jpeg', Math.floor(3.9 * MB)),

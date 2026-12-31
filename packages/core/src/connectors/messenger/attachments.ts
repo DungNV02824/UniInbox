@@ -17,6 +17,9 @@ const attachmentSchema = z.looseObject({
 
 type RawAttachment = z.infer<typeof attachmentSchema>;
 
+/** Chữ thay cho sticker không có link ảnh (tin không có đính kèm nào) — bot nhận ra đây là sticker qua chữ này. */
+export const STICKER_NOTE = '[Nhãn dán]';
+
 const MEDIA_TYPES = new Set(['image', 'video', 'audio', 'file']);
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -117,7 +120,7 @@ export function mapAttachments(list: unknown[] | undefined, text: string | undef
       if (key && seenStickers.has(key)) continue;
       if (key) seenStickers.add(key);
       if (url) attachments.push({ url: url.toString(), type: 'sticker', ...withMime(url) });
-      else notes.push('[Nhãn dán]');
+      else notes.push(STICKER_NOTE);
       continue;
     }
 

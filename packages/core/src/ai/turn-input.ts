@@ -10,11 +10,13 @@
 // 3. KHÔNG nằm trong trigger_message_ids của bất kỳ ai_runs nào của hội thoại.
 // Điều 3 + độ trễ PENDING_RACE_SLACK_SEC xử lý thứ tự commit: created_at = lúc transaction lưu tin BẮT ĐẦU, nên
 // tin commit muộn có thể có created_at nhỏ hơn tin kích hoạt của lần chạy trước — so mốc thuần sẽ bỏ sót mãi.
+// Lượt bỏ qua vì khách chỉ gửi sticker / GIF không tính vào mốc (movesWatermarkSql).
 // Lần chạy bị hủy (chống đua) ghi trigger rỗng nên không đẩy mốc: lần chạy lại thấy đủ tin. So sánh created_at
 // hoàn toàn trong SQL, không qua Date của JS (mất micro giây).
 import { aiRuns, contacts, conversations, handoffs, messages, users } from '@dezon/db';
 import { HANDOFF_REASON_LABELS, type HandoffReasonCode, type MessageAttachment } from '@dezon/shared';
 import { and, asc, desc, eq, sql, type SQL } from 'drizzle-orm';
+import { STICKER_NOTE } from '../connectors/messenger/attachments';
 import type { DbLike } from '../inbox/read-model';
 import { readObjectLimited } from '../media/storage';
 import type { MediaStorage } from '../media/types';
@@ -49,6 +51,66 @@ export interface PendingMessage {
   sentAt?: Date;
   /** Lúc lưu (created_at) — khóa phụ khi trùng sent_at, giống thứ tự dòng hội thoại (loadTurnHistory). */
   createdAt?: Date;
+}
+
+// ---------- Phân loại đính kèm: ảnh khách gửi / sticker / GIF ----------
+
+/** Ảnh động GIF: nền tảng cũng báo type 'image' nhưng là biểu cảm (và model không đọc được), không phải ảnh khách gửi. */
+function isGifAttachment(a: MessageAttachment): boolean {
+  return a.type === 'image' && normalizeImageMime(a.mime ?? '') === 'image/gif';
+}
+
+/**
+ * Tệp đính kèm tính là "ảnh khách gửi" (đánh số "Ảnh k/N"): type 'image' trừ GIF, kể cả tải hỏng (storage_key '').
+ * Sticker đã là type 'sticker' từ lúc nhận webhook (connectors/messenger/attachments.ts, cả 'image' có sticker_id).
+ */
+function isImageAttachment(a: MessageAttachment): boolean {
+  return a.type === 'image' && !isGifAttachment(a);
+}
+
+type MessageContent = Pick<PendingMessage, 'text' | 'attachments'>;
+
+/** Nội dung một tin cho dòng hội thoại: sticker / GIF tách khỏi số ảnh/tệp để model không tưởng khách gửi ảnh. */
+export function historyContent(
+  m: MessageContent,
+): Pick<ChatHistoryItem, 'text' | 'attachmentCount' | 'hasSticker' | 'hasGif'> {
+  const stickerNote = m.text?.trim() === STICKER_NOTE;
+  const stickers = m.attachments.filter((a) => a.type === 'sticker').length;
+  const gifs = m.attachments.filter(isGifAttachment).length;
+  return {
+    text: stickerNote ? null : m.text,
+    attachmentCount: m.attachments.length - stickers - gifs,
+    ...(stickers > 0 || stickerNote ? { hasSticker: true } : {}),
+    ...(gifs > 0 ? { hasGif: true } : {}),
+  };
+}
+
+/** Tin chỉ có sticker / GIF, không kèm chữ hay ảnh/tệp nào ⇒ bot không trả lời. */
+export function isReactionOnlyMessage(m: MessageContent): boolean {
+  const c = historyContent(m);
+  return !c.text?.trim() && c.attachmentCount === 0 && (c.hasSticker === true || c.hasGif === true);
+}
+
+/**
+ * ai_runs.error của lượt bỏ qua vì mọi tin khách đang chờ chỉ là sticker / GIF (không gọi AI, không trả lời). Lượt này
+ * đánh dấu đúng các tin đó là đã xử lý nhưng KHÔNG đẩy mốc "tin kích hoạt mới nhất" (movesWatermarkSql).
+ */
+export const AI_SKIP_REACTION_ONLY = 'Khách chỉ gửi sticker/GIF, không kèm chữ';
+
+/**
+ * Lượt có đẩy mốc "tin kích hoạt mới nhất" không: trừ lượt AI_SKIP_REACTION_ONLY — bot im lặng nên tin chữ cũ chưa ai
+ * trả lời (lượt lỗi AI được trả lại, tin đến lúc AI tổng tắt) không được coi là đã xử lý chỉ vì khách thả sticker sau đó.
+ */
+const movesWatermarkSql = (error: SQL): SQL => sql`${error} is distinct from ${AI_SKIP_REACTION_ONLY}`;
+
+/** Như isReactionOnlyMessage, dạng điều kiện SQL cho tin `alias` (quét "Tái chăm sóc" — reengage.ts). */
+export function reactionOnlyMessageSql(alias: string): SQL {
+  const m = sql.raw(alias);
+  return sql`((btrim(coalesce(${m}.text, ''), E' \\t\\r\\n') = '' and jsonb_array_length(${m}.attachments) > 0
+      or btrim(coalesce(${m}.text, ''), E' \\t\\r\\n') = ${STICKER_NOTE})
+    and not exists (select 1 from jsonb_array_elements(${m}.attachments) ra
+      where coalesce(ra ->> 'type', '') <> 'sticker'
+        and not (coalesce(ra ->> 'type', '') = 'image' and lower(coalesce(ra ->> 'mime', '')) like 'image/gif%')))`;
 }
 
 /**
@@ -95,6 +157,7 @@ export function lastTriggerWatermarkSql(conv: SQL | string): SQL {
   return sql`((select max(w.created_at) from ${messages} w where w.id = any(coalesce((
       select r.trigger_message_ids from ${aiRuns} r
       where r.conversation_id = ${conv} and cardinality(r.trigger_message_ids) > 0
+        and ${movesWatermarkSql(sql`r.error`)}
       order by r.created_at desc, r.id desc limit 1
     ), '{}'::uuid[]))) - make_interval(secs => ${PENDING_RACE_SLACK_SEC}))`;
 }
@@ -120,7 +183,13 @@ export async function loadPendingMessages(
   const [run] = await db
     .select({ ids: aiRuns.triggerMessageIds })
     .from(aiRuns)
-    .where(and(eq(aiRuns.conversationId, conversationId), sql`cardinality(${aiRuns.triggerMessageIds}) > 0`))
+    .where(
+      and(
+        eq(aiRuns.conversationId, conversationId),
+        sql`cardinality(${aiRuns.triggerMessageIds}) > 0`,
+        movesWatermarkSql(sql`${aiRuns.error}`),
+      ),
+    )
     .orderBy(desc(aiRuns.createdAt), desc(aiRuns.id))
     .limit(1);
   const trig = run?.ids ?? [];
@@ -220,8 +289,7 @@ async function loadCustomerMemory(
   ]);
   const older = earlier.reverse().map((r): ChatHistoryItem => ({
     role: r.senderType,
-    text: r.text,
-    attachmentCount: r.attachments.length,
+    ...historyContent(r),
     ...(r.senderType === 'agent' ? { agentName: r.agentName } : {}),
   }));
   return {
@@ -341,8 +409,7 @@ export async function loadTurnHistory(
     const imageRange = pendingIds.has(r.id) ? imageRanges?.get(r.id) : undefined;
     const item: ChatHistoryItem = {
       role,
-      text: r.text,
-      attachmentCount: r.attachments.length,
+      ...historyContent(r),
       sentAt: r.sentAt,
       ...(role === 'agent' ? { agentName: r.agentName } : {}),
       ...(imageRange ? { imageRange } : {}),
@@ -352,11 +419,6 @@ export async function loadTurnHistory(
   // Mốc sau tin cuối của lịch sử (vd. vừa "trả lại cho AI" rồi khách mới nhắn) vẫn thuộc lịch sử.
   while (mi < markers.length) out.history.push(markers[mi++]!);
   return out;
-}
-
-/** Tệp đính kèm tính là "ảnh khách gửi" (đánh số "Ảnh k/N"): mọi type 'image', kể cả tải hỏng (storage_key ''). */
-function isImageAttachment(a: MessageAttachment): boolean {
-  return a.type === 'image';
 }
 
 /** Dung lượng đã lưu (storeMedia ghi `size` vào jsonb; không có trong schema) — để loại ảnh trước khi tải. */
@@ -401,13 +463,13 @@ export function pendingImageRanges(
 }
 
 /**
- * MỌI ảnh (type 'image') trong tin khách chưa xử lý (đã giới hạn PENDING_MAX_AGE_HOURS) theo thứ tự (sent_at,
- * created_at, id) — tin cũ ⇒ mới, trong một tin theo thứ tự đính kèm — để prompt đánh số "Ảnh k/N" đúng số ảnh
+ * MỌI ảnh (type 'image', trừ GIF — isImageAttachment) trong tin khách chưa xử lý (đã giới hạn
+ * PENDING_MAX_AGE_HOURS) theo thứ tự (sent_at, created_at, id) — tin cũ ⇒ mới, trong một tin theo thứ tự đính kèm — để prompt đánh số "Ảnh k/N" đúng số ảnh
  * khách gửi (xem PromptImage), khớp imageRange của loadTurnHistory và "[gửi N ảnh/tệp]"; mỗi ảnh mang
  * `messageIndex` (thứ tự tin trong lượt) + `sentAt` để nhãn chỉ rõ ảnh thuộc tin nào. Ảnh cũ hơn
  * CHATBOT_MAX_IMAGES ảnh cuối ⇒ skipped 'limit'. Trong cửa sổ, xét MỚI ⇒ CŨ, TRƯỚC khi tải (dựa vào metadata):
  * tải hỏng lúc nhận (storage_key '') ⇒ 'unavailable' (vẫn giữ chỗ trong đánh số), định dạng model không đọc
- * được (gif, svg…) ⇒ 'unsupported', `size` đã lưu > CHATBOT_MAX_IMAGE_BYTES ⇒ 'too_large', cộng `size` vào thì
+ * được (svg, bmp…) ⇒ 'unsupported', `size` đã lưu > CHATBOT_MAX_IMAGE_BYTES ⇒ 'too_large', cộng `size` vào thì
  * vượt CHATBOT_MAX_IMAGES_TOTAL_BYTES ⇒ 'over_total' (ảnh mới được ưu tiên) — các ảnh này KHÔNG đọc từ kho. Chỉ
  * tải (song song, qua stream, dừng ngay khi vượt CHATBOT_MAX_IMAGE_BYTES ⇒ 'too_large') các ảnh còn lại; sau khi
  * tải kiểm lại theo dung lượng thật (không tải được / rỗng ⇒ 'unavailable', vượt tổng ⇒ 'over_total'). Khớp

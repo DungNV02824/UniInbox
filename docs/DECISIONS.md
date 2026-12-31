@@ -314,7 +314,8 @@ Yêu cầu của chủ dự án: "gom tất cả tin nhắn về". Webhook khôn
 
 ## 2026-11-09 — Chatbot: kiểm tra ảnh, chuyển người trung thực
 
-- **Ảnh:** mỗi lượt bot xem tối đa 10 ảnh, xếp theo thứ tự gửi (sent_at, created_at, id), nhãn "Ảnh k/N — thuộc tin lúc HH:MM:SS (tin thứ m trong lượt này)". Ảnh tải lỗi / quá 4 MB / GIF / vượt ngân sách 13,5 MB (≈ 18 MB base64, dưới giới hạn 20 MB của Gemini) vẫn giữ số thứ tự và được ghi chú cho model; kiểm `size`/MIME trước khi đọc kho, đọc có giới hạn qua stream. Timeout LLM +3 s/ảnh (tối đa +30 s), lượt có ảnh chỉ thử lại 1 lần khi hết giờ.
+- **Ảnh:** mỗi lượt bot xem tối đa 10 ảnh, xếp theo thứ tự gửi (sent_at, created_at, id), nhãn "Ảnh k/N — thuộc tin lúc HH:MM:SS (tin thứ m trong lượt này)". Ảnh tải lỗi / quá 4 MB / định dạng lạ / vượt ngân sách 13,5 MB (≈ 18 MB base64, dưới giới hạn 20 MB của Gemini) vẫn giữ số thứ tự và được ghi chú cho model; kiểm `size`/MIME trước khi đọc kho, đọc có giới hạn qua stream. Timeout LLM +3 s/ảnh (tối đa +30 s), lượt có ảnh chỉ thử lại 1 lần khi hết giờ.
+- **Sticker / GIF không phải ảnh khách gửi** (mọi bot, mọi kênh): AI chỉ thấy chữ "[Khách gửi sticker]" / "[Khách gửi ảnh động GIF]", không đánh số "Ảnh k/N". Khách chỉ gửi sticker/GIF, không kèm chữ hay ảnh/tệp ⇒ không gọi AI, không trả lời, không hiện "đang soạn tin" (ai_runs `no_reply`), không tính là khách bị bỏ sót. Nút 👍 của Messenger cũng là sticker.
 - **Chat thử** nhận tối đa 10 ảnh (JPEG/PNG/WebP; GIF bị từ chối), lượt cũ chỉ gửi `imageCount`.
 - **escalate.messages_to_customer** (0–3 tin): gửi cho khách thay `handoffMessage` khi chuyển người (vd. báo thù lao). Escalate vì độ tự tin thấp không gửi câu trả lời.
 - **Bộ chặn "đã chuyển" giả:** reply tự nói đã chuyển cho nhân viên/bộ phận ⇒ gọi lại model 1 lần; vẫn nói ⇒ hệ thống tự đổi thành escalate `other` với các tin đó (ghi `handoff_claim_guard` trong ai_runs.tool_calls). Cần vì ở tốc độ 'fast' (thinking minimal) model hay nói đã chuyển mà không gọi escalate.

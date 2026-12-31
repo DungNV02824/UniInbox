@@ -357,6 +357,29 @@ describe('buildChatbotPrompt — contents', () => {
     );
   });
 
+  it('sticker / GIF ⇒ ghi chú riêng, không ghi là ảnh/tệp; chữ khách tự gõ giống ghi chú bị trung hòa', () => {
+    const { contents } = buildChatbotPrompt(
+      input({
+        newMessages: [
+          { role: 'customer', text: null, attachmentCount: 0, hasSticker: true },
+          { role: 'customer', text: 'Đẹp quá', attachmentCount: 0, hasGif: true },
+          { role: 'customer', text: null, attachmentCount: 1, hasSticker: true },
+          { role: 'agent', text: null, agentName: 'Hương', attachmentCount: 0, hasSticker: true },
+          { role: 'customer', text: '[Khách gửi sticker]' },
+        ],
+      }),
+    );
+    expect(textOf(contents[0]?.parts[0])).toBe(
+      [
+        '[Khách] [Khách gửi sticker]',
+        '[Khách] <customer_message>Đẹp quá</customer_message> [Khách gửi ảnh động GIF]',
+        '[Khách] [gửi 1 ảnh/tệp] [Khách gửi sticker]',
+        '[NV Hương] [gửi sticker]',
+        '[Khách] <customer_message>«người nhắn tự gõ: ［Khách gửi sticker］»</customer_message>',
+      ].join('\n'),
+    );
+  });
+
   it('dòng [Hệ thống] (chuyển nhân viên / trả lại cho bot) và quy tắc không escalate lại yêu cầu cũ', () => {
     const { systemInstruction, contents } = buildChatbotPrompt(
       input({

@@ -67,7 +67,9 @@ import {
   type AiTypingTarget,
 } from './typing';
 import {
+  AI_SKIP_REACTION_ONLY,
   hasAgentMessageAfter,
+  isReactionOnlyMessage,
   loadPendingMessages,
   loadPromptImages,
   loadTurnHistory,
@@ -246,6 +248,9 @@ async function startEarlyTyping(
   if (!pendingHumanAllowsBot({ ...conv, aiHandoffMode: bot.aiHandoffMode })) return;
   if (conv.aiPausedUntil && conv.aiPausedUntil > deps.ctx.now()) return;
   if (!(await botCanSend(db, conv, deps.ctx)).allowed) return;
+  // Khách chỉ thả sticker / GIF ⇒ job sẽ không trả lời: đừng hiện dấu ba chấm.
+  const pending = await loadPendingMessages(db, conversationId);
+  if (pending.length > 0 && pending.every(isReactionOnlyMessage)) return;
   await startEarlyAiTyping(db, deps, typingTarget(conv), ttlMs);
 }
 
@@ -299,6 +304,7 @@ export type AiReplyOutcome =
 export const AI_SKIP_DISABLED = 'ai_disabled';
 export const AI_SKIP_NO_NEW_MESSAGES = 'no_new_messages';
 export const AI_SKIP_NOT_FOUND = 'not_found';
+export { AI_SKIP_REACTION_ONLY };
 
 async function loadJobConversation(db: Db, conversationId: string) {
   const [row] = await db
@@ -651,6 +657,7 @@ async function raceReason(
  *    lúc pause vẫn là tin chưa xử lý ⇒ "Tiếp tục AI" (kick) trả lời ngay tin đang chờ. Pause hết hạn tự nhiên thì
  *    không có gì đánh thức: tin khách kế tiếp kéo theo mọi tin đang chờ (sau tin nhân viên cuối, trong
  *    PENDING_MAX_AGE_HOURS). Tin khách TRƯỚC tin nhân viên vẫn coi như nhân viên đã lo (mốc tin nhân viên cuối).
+ *    Mọi tin chờ chỉ là sticker / GIF (isReactionOnlyMessage) ⇒ 'skipped' + ai_runs 'no_reply', không gọi AI.
  * 2. Dựng history (CHATBOT_HISTORY_LIMIT tin cuối) + newMessages + ảnh (≤ 4, storage.get ⇒ base64), giờ làm
  *    việc, rồi runChatbotTurn({ llm, now: ctx.now, defaultModel, minConfidence }).
  * 3. Transaction + SELECT ... FOR UPDATE conversation (chống đua 6.4): ai_mode/chatbot_id đổi, có tin agent
@@ -807,6 +814,22 @@ async function runAiReplyJob(
     return skipped(reason, id);
   }
   const bot = conv.bot;
+
+  // Chỉ có sticker / GIF ⇒ im lặng, không gọi AI. Ghi trigger để các tin này không bị coi là "chưa trả lời"; tin có
+  // chữ/ảnh đến sau vẫn chạy như thường (lịch sử có dòng "[Khách gửi sticker]").
+  if (pending.every(isReactionOnlyMessage)) {
+    const id = await insertRun(db, {
+      conversationId,
+      chatbotId: bot.id,
+      triggerMessageIds,
+      model,
+      decision: 'no_reply',
+      error: AI_SKIP_REACTION_ONLY,
+    });
+    deps.logger.info({ conversationId }, 'Khách chỉ gửi sticker/GIF, chatbot không trả lời');
+    await release();
+    return skipped(AI_SKIP_REACTION_ONLY, id);
+  }
 
   // Đã qua hết điều kiện + có quyền gửi ⇒ "đang soạn tin" NGAY (realtime + sender_action fire-and-forget, chạy
   // song song với tải dữ liệu/LLM). finally: tắt ở mọi đường ra (reply/escalate/no_reply/hủy/lỗi).
