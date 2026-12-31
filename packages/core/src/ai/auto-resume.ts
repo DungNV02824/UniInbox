@@ -27,7 +27,12 @@ import { AI_MANUAL_PROBE_ATTEMPTS, probeLlm } from './llm-probe';
 import { type AiRuntimeDeps } from './runtime';
 import { returnConversationToBot } from './service';
 import { getAiSettings } from './settings';
-import { autoResumedHandoffSql, loadPendingMessages } from './turn-input';
+import {
+  autoResumedHandoffSql,
+  isReactionOnlyMessage,
+  loadPendingMessages,
+  reactionOnlyMessageSql,
+} from './turn-input';
 
 // Lời gọi thử AI nằm ở llm-probe (dùng chung với ai-outage-lark); giữ export cũ cho API.
 export {
@@ -427,7 +432,7 @@ export interface AiMissedReplyCandidate {
 
 /**
  * Điều kiện SQL (lọc thô) của hội thoại "bị bỏ sót": bot đang gắn + bật, ai_mode 'auto', KHÔNG pending_human, không
- * tạm dừng AI; tin cuối (bỏ system và echo tự động của Page) là của khách, gửi trong AI_MISSED_REPLY_MAX_AGE_HOURS
+ * tạm dừng AI; tin cuối (bỏ system, echo tự động của Page và sticker / GIF của khách) là của khách, gửi trong AI_MISSED_REPLY_MAX_AGE_HOURS
  * giờ và cũ hơn AI_MISSED_REPLY_MIN_AGE_MIN phút (tránh lượt đang chờ debounce), chưa nằm trong trigger của lượt AI
  * nào. listAiMissedReplies kiểm thêm loadPendingMessages + botCanSend.
  */
@@ -442,6 +447,7 @@ function missedWhere(now: Date) {
     sql`exists (select 1 from (
         select m.id, m.sender_type, m.sent_at from ${messages} m
         where m.conversation_id = ${conversations.id} and m.sender_type <> 'system' and ${notAutomatedEcho(sql`m.raw`)}
+          and not (m.sender_type = 'customer' and ${reactionOnlyMessageSql('m')})
         order by m.sent_at desc, m.id desc
         limit 1
       ) l
@@ -496,7 +502,9 @@ export async function listAiMissedReplies(
     const keep = await Promise.all(
       chunk.map(
         async (r) =>
-          (await loadPendingMessages(db, r.id)).length > 0 && (await botCanSend(db, r, ctx)).allowed,
+          // Chỉ còn sticker / GIF ⇒ bot không trả lời, không tính là bỏ sót.
+          !(await loadPendingMessages(db, r.id)).every(isReactionOnlyMessage) &&
+          (await botCanSend(db, r, ctx)).allowed,
       ),
     );
     chunk.forEach((r, k) => {

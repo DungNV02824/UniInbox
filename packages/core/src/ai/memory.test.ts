@@ -59,6 +59,14 @@ describe('compactEarlierMessages', () => {
     ]);
   });
 
+  it('sticker trả lời câu hỏi được giữ (không thành ảnh); sticker lẻ bị bỏ', () => {
+    const sticker = { role: 'customer' as const, text: null, attachmentCount: 0, hasSticker: true };
+    expect(compactEarlierMessages([bot('Chị ưng mẫu này không ạ?'), sticker, sticker])).toEqual([
+      bot('Chị ưng mẫu này không ạ?'),
+      { role: 'customer', text: null, hasSticker: true },
+    ]);
+  });
+
   it('vượt ngân sách ⇒ giữ đoạn mở đầu + phần mới nhất, đúng thứ tự', () => {
     const out = compactEarlierMessages(
       Array.from({ length: 300 }, (_, i) => khach(`tin ${i} ${'x'.repeat(100)}`)),

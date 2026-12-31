@@ -50,7 +50,12 @@ import { notAutomatedEcho } from '../pipeline/automation-echo';
 import { firstCustomerMessageAtSql } from '../pipeline/window-anchor';
 import { botCanSendWith } from './delivery';
 import { getAiSettings } from './settings';
-import { lastAgentMessageAtSql, lastResolvedHandoffAtSql, lastTriggerWatermarkSql } from './turn-input';
+import {
+  lastAgentMessageAtSql,
+  lastResolvedHandoffAtSql,
+  lastTriggerWatermarkSql,
+  reactionOnlyMessageSql,
+} from './turn-input';
 
 /** Tin khách cuối mới hơn chừng này phút ⇒ chưa tính là "bị bỏ sót" (luồng debounce thường đang lo). */
 export const REENGAGE_MIN_WAIT_MINUTES = 5;
@@ -110,12 +115,16 @@ function assertDays(days: number): void {
   }
 }
 
-/** Số tin khách chưa xử lý của hội thoại (cột ngoài) trong `days` ngày — CÙNG quy tắc loadPendingMessages. */
+/**
+ * Số tin khách chưa xử lý của hội thoại (cột ngoài) trong `days` ngày — CÙNG quy tắc loadPendingMessages, trừ tin chỉ
+ * có sticker / GIF (bot không trả lời).
+ */
 function waitingMessagesSql(days: number): SQL<number> {
   const conv = sql`${conversations.id}`;
   return sql<number>`(select count(*)::int from ${messages} pm
     where pm.conversation_id = ${conv} and pm.sender_type = 'customer'
       and pm.sent_at > now() - make_interval(hours => ${days * 24})
+      and not ${reactionOnlyMessageSql('pm')}
       and pm.created_at > coalesce(greatest(${lastTriggerWatermarkSql(conv)}, ${lastAgentMessageAtSql(conv)},
         ${lastResolvedHandoffAtSql(conv)}), '-infinity'::timestamptz)
       and not exists (select 1 from ${aiRuns} r

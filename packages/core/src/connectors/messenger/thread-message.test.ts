@@ -92,6 +92,17 @@ describe('threadMessageToInbound', () => {
     expect(out.text).toBe('[Tệp đính kèm] hong.bin');
   });
 
+  it('sticker có ở cả `sticker` lẫn attachments (cùng tệp) ⇒ chỉ một sticker, không thành ảnh', () => {
+    const out = threadMessageToInbound(
+      msg({
+        attachments: [{ mimeType: 'image/png', image: { url: 'https://cdn.test/s.png?a=1' } }],
+        sticker: 'https://cdn.test/s.png?b=2',
+      }),
+      ctx,
+    )!;
+    expect(out.attachments).toEqual([{ url: 'https://cdn.test/s.png?b=2', type: 'sticker' }]);
+  });
+
   it('chia sẻ liên kết: có text thì giữ text; không text thì ghi chú link thật (bỏ l.facebook.com)', () => {
     const shares = [
       { link: 'https://l.facebook.com/l.php?u=https%3A%2F%2Fdezon.vn%2Fa&h=x', name: 'Mẫu nhà' },

@@ -65,7 +65,7 @@ function askedLine(ours: readonly ChatHistoryItem[]): ChatHistoryItem | null {
 }
 
 /**
- * Rút gọn các tin cũ: giữ lời KHÁCH (chữ/số, ảnh/tệp, hoặc biểu tượng trả lời một câu của bên mình) kèm các câu hỏi của
+ * Rút gọn các tin cũ: giữ lời KHÁCH (chữ/số, ảnh/tệp, hoặc biểu tượng/sticker trả lời một câu của bên mình) kèm các câu hỏi của
  * bot/nhân viên ngay trước đó, để câu trả lời cụt ("2 tỷ", "chưa có em", 👍) vẫn hiểu được. Lời bot khác bị bỏ. Câu hỏi
  * cuối chưa có trả lời trong phần này được giữ: câu trả lời có thể là tin đầu của khoảng lịch sử đầy đủ.
  * Vượt EARLIER_MAX_CHARS ⇒ giữ đoạn mở đầu (EARLIER_OPENING_CHARS) + phần MỚI NHẤT, bỏ đoạn giữa.
@@ -84,7 +84,8 @@ export function compactEarlierMessages(messages: readonly ChatHistoryItem[]): Ch
       continue;
     }
     const files = m.attachmentCount ?? 0;
-    if (files === 0 && !HAS_CONTENT_RE.test(text) && !(text && ours.length > 0)) continue;
+    const symbol = text !== '' || m.hasSticker === true || m.hasGif === true;
+    if (files === 0 && !HAS_CONTENT_RE.test(text) && !(symbol && ours.length > 0)) continue;
     const asked = askedLine(ours);
     ours = [];
     push([
@@ -93,6 +94,8 @@ export function compactEarlierMessages(messages: readonly ChatHistoryItem[]): Ch
         role: 'customer',
         text: text ? head(text, EARLIER_CUSTOMER_MAX_CHARS) : null,
         ...(files > 0 ? { attachmentCount: files } : {}),
+        ...(m.hasSticker ? { hasSticker: true } : {}),
+        ...(m.hasGif ? { hasGif: true } : {}),
       },
     ]);
   }

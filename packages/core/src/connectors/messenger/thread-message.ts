@@ -88,12 +88,15 @@ export function threadMessageToInbound(
 
   const attachments: InboundAttachment[] = [];
   const notes: string[] = [];
+  const sticker = parseHttpUrl(msg.sticker);
   for (const att of msg.attachments) {
     const mapped = mapAttachment(att);
+    // Graph có thể trả sticker ở cả `sticker` lẫn attachments (image_data) ⇒ cùng tệp thì chỉ giữ bản sticker.
+    if (sticker && mapped?.type === 'image' && parseHttpUrl(mapped.url)?.pathname === sticker.pathname)
+      continue;
     if (mapped) attachments.push(mapped);
     else notes.push(att.name ? `[Tệp đính kèm] ${att.name}` : '[Tệp đính kèm không hỗ trợ]');
   }
-  const sticker = parseHttpUrl(msg.sticker);
   if (sticker) attachments.push({ url: sticker.toString(), type: 'sticker' });
   notes.push(...shareNotes(msg));
 

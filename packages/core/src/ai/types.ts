@@ -61,8 +61,12 @@ export interface ChatHistoryItem {
   text: string | null;
   /** Tên nhân viên (role 'agent') để gắn nhãn [NV <tên>]; thiếu ⇒ [NV]. */
   agentName?: string | null;
-  /** Số tệp/ảnh đính kèm (prompt ghi "[gửi 2 ảnh/tệp]"). */
+  /** Số tệp/ảnh đính kèm, KHÔNG tính sticker và ảnh động GIF (prompt ghi "[gửi 2 ảnh/tệp]"). */
   attachmentCount?: number;
+  /** Tin có sticker ⇒ prompt ghi "[Khách gửi sticker]", không tính là ảnh khách gửi. */
+  hasSticker?: boolean;
+  /** Tin có ảnh động GIF ⇒ prompt ghi "[Khách gửi ảnh động GIF]", không tính là ảnh khách gửi. */
+  hasGif?: boolean;
   /**
    * Tin MỚI có ảnh: vị trí (1-based, khớp "Ảnh k/N" của danh sách PromptImage) của ảnh đầu/cuối trong tin ⇒ prompt
    * ghi "[gửi 3 ảnh/tệp: ảnh 4–6]" để model biết ảnh nào thuộc tin (công trình) nào.
