@@ -4,10 +4,8 @@ import {
   createS3Storage,
   getLarkErrorConfig,
   maybeScheduleChatbotReply,
-  notifyPendingHumanPhoneSafe,
   safeErrorMessage,
   type ChannelConnector,
-  type CustomerMessageStoredEvent,
   type CredentialsCipher,
   type MediaStorage,
   type PipelineDeps,
@@ -183,13 +181,11 @@ export function createPipelineRuntime(env: Env, logger: Logger): PipelineRuntime
   };
 
   const ai = createAiRuntime(env, deps, logger.child({ component: 'ai' }));
-  // Khách để lại SĐT khi hội thoại đang chờ người (chưa ai nhận) ⇒ thẻ Lark — chạy cả khi không có LLM (nhân viên
-  // vẫn có thể tự chuyển "Cần người"). Không bao giờ ném.
-  const pendingPhoneHook = (event: CustomerMessageStoredEvent) =>
-    notifyPendingHumanPhoneSafe(handle.db, ai.deps, event);
+  // Thẻ Lark "📞 Khách để lại SĐT" ĐÃ TẮT cho mọi bot (chủ sản phẩm, 2027-01-01). Bật lại: gọi
+  // notifyPendingHumanPhoneSafe (@dezon/core) trong onCustomerMessageStored, kể cả khi AI tắt.
   if (ai.enabled) {
     // Chỉ lên lịch khi có LLM: không có key thì không tạo job ai-reply thừa.
-    const scheduleHook = createCustomerMessageHook(
+    deps.onCustomerMessageStored = createCustomerMessageHook(
       handle.db,
       ai.deps.redis,
       ai.deps.scheduler,
@@ -197,12 +193,6 @@ export function createPipelineRuntime(env: Env, logger: Logger): PipelineRuntime
       maybeScheduleChatbotReply,
       ai.deps,
     );
-    deps.onCustomerMessageStored = async (event) => {
-      await scheduleHook(event);
-      await pendingPhoneHook(event);
-    };
-  } else {
-    deps.onCustomerMessageStored = pendingPhoneHook;
   }
 
   // Tin bot 'queued' bị bỏ rơi (worker chết giữa commit và enqueue) ⇒ xếp hàng lại định kỳ.
